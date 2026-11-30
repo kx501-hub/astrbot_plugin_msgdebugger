@@ -173,6 +173,9 @@ class DebugObserver:
         self.nested_tool_state = contextvars.ContextVar(
             "msgdebugger_nested_tool_state", default=None
         )
+        self.handler_source = contextvars.ContextVar(
+            "msgdebugger_handler_source", default=None
+        )
         self.coverage = {
             "handlers": False,
             "runner": False,
@@ -253,6 +256,63 @@ class DebugObserver:
         except Exception as exc:
             return {"unavailable": type(exc).__name__}
 
+    def request_origin(self, runner, event) -> dict[str, str]:
+        """Identify a model request using the request owner and runner context.
+
+        Args:
+            runner: Agent runner that is calling the provider.
+            event: Event associated with the runner, if available.
+
+        Returns:
+            Origin classification with a source name when it is known.
+        """
+        from astrbot.core.star.star import star_map
+
+        if event is None:
+            return {"kind": "unknown"}
+        request = runner.req
+        hooks = type(getattr(runner, "agent_hooks", None))
+        main_agent = hooks.__name__ == "MainAgentHooks" and hooks.__module__ in {
+            "astrbot.core.astr_agent_hooks",
+            "astrbot.core.astr_agent_runtime.hooks",
+        }
+        event_request = event.get_extra("provider_request") if main_agent else None
+        for candidate in (request, event_request):
+            source = getattr(candidate, "_msgdebugger_request_source", None)
+            if source:
+                return {"kind": "plugin", "source": source}
+            plugin_id = getattr(candidate, "_plugin_id", None)
+            if plugin_id:
+                plugin = next(
+                    (
+                        p
+                        for p in star_map.values()
+                        if getattr(p, "plugin_id", None) == plugin_id
+                    ),
+                    None,
+                )
+                return {
+                    "kind": "plugin",
+                    "source": getattr(plugin, "name", None) or plugin_id,
+                }
+        if self.nested_tool_state.get() is not None:
+            return {"kind": "tool"}
+        if source := self.handler_source.get():
+            return {"kind": "plugin", "source": source}
+        if getattr(event, "event_kind", None) == "agent_wakeup":
+            source = getattr(event, "source", None)
+            source_id = getattr(event, "source_id", None)
+            if source == "plugin" and source_id:
+                return {"kind": "plugin", "source": source_id}
+            return {"kind": "automation"}
+        if (
+            main_agent
+            and event_request is None
+            and event.get_extra("_md_platform_message_seen")
+        ):
+            return {"kind": "user"}
+        return {"kind": "unknown"}
+
     def wrap_handler(self, metadata) -> None:
         """Wrap a handler once, preserving coroutine or generator semantics.
 
@@ -277,6 +337,7 @@ class DebugObserver:
             return
         if "msgdebugger" in metadata.handler_module_path:
             return
+        from astrbot.core.provider.entities import ProviderRequest
         from astrbot.core.star.star import star_map
 
         owner = star_map.get(metadata.handler_module_path)
@@ -296,13 +357,17 @@ class DebugObserver:
             started = time.perf_counter()
             error = None
             returned = None
+            token = self.handler_source.set(source)
             try:
                 returned = await original(event, *args, **kwargs)
+                if isinstance(returned, ProviderRequest):
+                    returned._msgdebugger_request_source = source
                 return returned
             except BaseException as exc:
                 error = type(exc).__name__
                 raise
             finally:
+                self.handler_source.reset(token)
                 after = self.handler_snapshot(event, args)
                 self.emit(
                     event,
@@ -326,7 +391,14 @@ class DebugObserver:
                     before = self.handler_snapshot(event, args) if self.active else {}
                     started = time.perf_counter()
                     try:
-                        item = await iterator.__anext__()
+                        token = self.handler_source.set(source) if self.active else None
+                        try:
+                            item = await iterator.__anext__()
+                        finally:
+                            if token is not None:
+                                self.handler_source.reset(token)
+                        if self.active and isinstance(item, ProviderRequest):
+                            item._msgdebugger_request_source = source
                     except StopAsyncIteration:
                         after = (
                             self.handler_snapshot(event, args) if self.active else {}
@@ -441,6 +513,7 @@ class DebugObserver:
                         {
                             "attempt_id": attempt,
                             "level": "runner_before_provider_conversion",
+                            "origin": self.request_origin(runner, event),
                             "provider": runner.provider.provider_config.get("id"),
                             "model": runner.req.model
                             if kwargs.get("include_model", True)

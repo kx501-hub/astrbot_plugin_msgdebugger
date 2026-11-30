@@ -136,7 +136,7 @@ def register_trace_page_routes(
                     ),
                 }
             else:
-                selected = {k: v for k, v in selected.items() if k != "attempt_id"}
+                selected = {k: v for k, v in selected.items() if k not in {"attempt_id", "origin"}}
             # Expand embedded newlines for readable prompt diffs.
             values.append(
                 json.dumps(selected, ensure_ascii=False, indent=2, sort_keys=True)

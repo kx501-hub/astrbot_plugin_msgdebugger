@@ -55,3 +55,36 @@ export function searchBox(placeholder, value, action, parent) {
 }
 export function hint(text, parent) { parent.append(el('p', text, 'hint')); }
 export const dataOf = stage => stage?.fields?.find(field => field.key === 'detail')?.json || {};
+
+
+// Local buttons stay inside their own scroll area. The main button follows
+// the page instead when the narrow layout removes the content scrollbar.
+export function scrollTopButton(scroller, label, pageLayout) {
+  let host = document.body;
+  if (!pageLayout) {
+    host = el('div', null, 'scroll-area');
+    scroller.replaceWith(host);
+    host.append(scroller);
+  }
+
+  const activeScroller = () => pageLayout?.matches ? window : scroller;
+  const control = el('button', '↑', 'scroll-top');
+  control.type = 'button';
+  control.title = label;
+  control.setAttribute('aria-label', label);
+  control.hidden = true;
+  if (pageLayout) control.classList.add('scroll-top-main');
+  host.append(control);
+
+  const update = () => {
+    const target = activeScroller();
+    control.hidden = (target === window ? window.scrollY : target.scrollTop) < 12;
+  };
+  control.onclick = () => activeScroller().scrollTo({top: 0, behavior: 'instant'});
+  scroller.addEventListener('scroll', update, {passive: true});
+  if (pageLayout) {
+    window.addEventListener('scroll', update, {passive: true});
+    pageLayout.addEventListener('change', update);
+  }
+  update();
+}

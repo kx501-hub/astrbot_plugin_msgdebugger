@@ -1,13 +1,6 @@
-import {el, card, raw, button, select, searchBox, hint, dataOf} from './ui.js';
+import {el, card, raw, button, select, searchBox, hint, dataOf, scrollTopButton} from './ui.js';
 
-export const roles = {system:'system · 全局指令',developer:'developer · 应用指令',user:'user · 输入材料',assistant:'assistant · 模型发言',tool:'tool · 工具返回'};
-const meanings = {
-  system:'告诉模型如何工作，例如人格、规则、技能目录。通常放在前面，以消息目录中的实际顺序为准。',
-  developer:'应用提供的行为要求。有些 API 使用这个角色；没有它也是正常的。',
-  user:'输入给模型的问题或材料。AstrBot 也可能在这里拼接时间、引用、插件附加内容。',
-  assistant:'模型一方的发言。出现在请求里时，它是被带回来的上下文，可能是以前的回复，也可能是要求调用工具；不是本次请求刚生成的回答。',
-  tool:'程序执行工具后交回的结果。模型通常要在下一次请求里读到它，才能据此继续回答；一轮对话中可以多次调用工具。'
-};
+const roles = {system:'system · 全局指令',developer:'developer · 应用指令',user:'user · 输入材料',assistant:'assistant · 模型发言',tool:'tool · 工具返回'};
 
 export function conversationGroup(trace) {
   const platform = trace.platform_id || String(trace.umo || '').split(':')[0] || '未知平台';
@@ -16,6 +9,13 @@ export function conversationGroup(trace) {
   // Legacy sessions may encode group/member combinations; do not guess their identity.
   return {key:JSON.stringify(['legacy',trace.umo || trace.id]),label:`旧记录 · ${trace.umo || '未知会话'}`,platform};
 }
+
+const originLabel = request => ({
+  plugin: request.origin?.source ? '插件发起 · ' + request.origin.source : '插件发起',
+  user: '用户消息触发',
+  tool: '工具内发起',
+  automation: '任务唤醒',
+})[request.origin?.kind] || '发起来源未知';
 
 export function buildJourney(trace) {
   const blocks=[];let attempt=-1;
@@ -79,6 +79,7 @@ export function overviewView(trace,parent,open) {
     if(block.kind==='request') {
       const response=block.stages.find(s=>['model_response','model_error','model_interrupted'].includes(s.key));
       const d=dataOf(response);
+      if(block.request.attempt_id) parts.push(originLabel(block.request));
       parts.push(`携带 ${block.request.messages?.length ?? '?'} 条消息`);
       if(response?.key==='model_interrupted') parts.push('请求中断');
       else if(d.error||d.response?.role==='err') parts.push('请求异常');
@@ -132,6 +133,7 @@ export function inputView(trace,req,state,parent,rerender,open) {
   }
   const top=el('div',null,'input-summary');
   top.append(el('strong',`一次请求 · ${messages.length} 条输入消息 · ${req.tools?.length || 0} 个可用工具`));
+  top.append(el('span', originLabel(req), 'badge'));
   parent.append(top);
   const allRequests=trace.stages.filter(s=>s.key==='model_request'&&dataOf(s).attempt_id).map(dataOf);
   const position=allRequests.findIndex(r=>r.attempt_id===req.attempt_id);
@@ -141,48 +143,141 @@ export function inputView(trace,req,state,parent,rerender,open) {
     while(common<messages.length&&common<previousMessages.length&&JSON.stringify(messages[common])===JSON.stringify(previousMessages[common]))common++;
     top.append(el('span',common===messages.length&&common===previousMessages.length?'与上一请求的消息列表相同。':`与上一请求相比：前 ${common} 条一致，后 ${messages.length-common} 条可能新增或变化。`,'muted'));
   }
-  top.append(el('span','序号是 messages 中的位置，不是模型调用次数。','muted'));
-  const shortcuts=el('div',null,'toolbar');parent.append(shortcuts);
-  button('从最后一条 user 开始',()=>{state.inputFilter='all';state.inputQuery='';state.messageIndex=lastUser>=0?lastUser:0;rerender();},shortcuts);
-  if(previousMessages&&common<messages.length)button('定位本次新增 / 变化处',()=>{state.inputFilter='all';state.inputQuery='';state.messageIndex=common;rerender();},shortcuts);
-  button('只看全局指令',()=>{state.inputFilter='instructions';state.messageIndex=null;state.messagePage=0;rerender();},shortcuts);
-  button(`查看工具目录（${req.tools?.length||0}）`,()=>open('tools'),shortcuts);
-  const filters=el('div',null,'toolbar input-filters');parent.append(filters);
-  select('消息范围',[['all','全部（原始顺序）'],['instructions','system / developer'],['user','user 输入材料'],['assistant','assistant 发言'],['tool','tool 工具结果']],state.inputFilter,v=>{state.inputFilter=v;state.messagePage=0;state.messageIndex=null;rerender();},filters);
-  searchBox('搜索消息内容',state.inputQuery,value=>{state.inputQuery=value;state.messagePage=0;state.messageIndex=null;rerender();},filters);
-  const visible=messages.map((message,index)=>({message,index})).filter(({message})=>(state.inputFilter==='all'||(state.inputFilter==='instructions'?['system','developer'].includes(message?.role):message?.role===state.inputFilter))&&JSON.stringify(message).toLowerCase().includes(state.inputQuery.toLowerCase()));
-  if(!visible.length){hint('没有符合筛选条件的消息。',parent);return;}
-  if(state.messageIndex===null||!visible.some(v=>v.index===state.messageIndex)) {
-    state.messageIndex=visible[0].index;
+  const shortcuts = el('div', null, 'toolbar input-view-actions');
+  parent.append(shortcuts);
+  const rawMode = state.inputView === 'json';
+  for (const [mode, label] of [['chat', '对话视图'], ['json', '原始 JSON']]) {
+    const toggle = button(label, () => {
+      state.inputView = mode;
+      rerender();
+    }, shortcuts);
+    toggle.setAttribute('aria-pressed', String(state.inputView === mode));
   }
-  const explorer=el('div',null,'message-explorer');parent.append(explorer);
-  const directory=el('div',null,'message-directory');explorer.append(directory);
-  directory.append(el('strong',`消息目录 · ${visible.length} 条`));
-  let selectedRow;
-  for(const {message,index} of visible) {
-    const row=button('',()=>{state.messageIndex=index;rerender();},directory);
-    row.className='message-row'+(index===state.messageIndex?' active':'');
-    if(index===state.messageIndex)selectedRow=row;
-    row.setAttribute('aria-pressed',String(index===state.messageIndex));
-    row.append(el('strong',`#${index+1} ${message?.role || '采集标记'}${index===lastUser?' · 最后一条 user':''}`));
-    const preview=typeof message?.content==='string'?message.content:JSON.stringify(message?.content??message);
-    row.append(el('small',preview.slice(0,90)||'无文本内容'));
+  button('查看工具目录', () => open('tools'), shortcuts);
+
+  if (rawMode) {
+    hint('这是 AstrBot 转换为服务商格式前的采集快照。采集时省略或截断的内容会保留相应标记。', parent);
+    const snapshot = {...req};
+    delete snapshot.origin;
+    parent.append(el('pre', JSON.stringify(snapshot, null, 2), 'input-raw'));
+    return;
   }
-  // Scroll only the directory; keep the page and message reader in place.
-  requestAnimationFrame(()=>{
-    if(!directory.isConnected||!selectedRow)return;
-    directory.scrollTop=Math.max(0,selectedRow.offsetTop-directory.offsetTop-directory.clientHeight/2+selectedRow.offsetHeight/2);
+
+  if (lastUser >= 0) button('定位最后一条 user', () => {
+    state.inputFilter = 'all';
+    state.inputQuery = '';
+    return open('input', undefined, 'input-message-' + lastUser);
+  }, shortcuts);
+  if (previousMessages && common < messages.length) button('定位新增 / 变化', () => {
+    state.inputFilter = 'all';
+    state.inputQuery = '';
+    return open('input', undefined, 'input-message-' + common);
+  }, shortcuts);
+
+  const filters = el('div', null, 'toolbar input-filters');
+  parent.append(filters);
+  select('消息范围', [['all', '全部'], ['instructions', 'system / developer'], ['user', 'user'], ['assistant', 'assistant'], ['tool', 'tool']], state.inputFilter, value => {
+    state.inputFilter = value;
+    rerender();
+  }, filters);
+  searchBox('搜索消息内容', state.inputQuery, value => {
+    state.inputQuery = value;
+    rerender();
+  }, filters);
+
+  const query = state.inputQuery.toLowerCase();
+  const visible = messages.map((message, index) => ({message, index})).filter(({message}) => {
+    const role = message?.role;
+    const matchesRole = state.inputFilter === 'all' || (state.inputFilter === 'instructions'
+      ? ['system', 'developer'].includes(role)
+      : role === state.inputFilter);
+    return matchesRole && (!query || JSON.stringify(message).toLowerCase().includes(query));
   });
-  const index=state.messageIndex,message=messages[index];
-  const reader=el('article',null,'message-reader');explorer.append(reader);
-  reader.dataset.readKey=`message-${index}`;
-  reader.append(el('h3',`#${index+1} ${roles[message?.role] || '未知角色 / 采集标记'}`),el('p',meanings[message?.role] || '请查看原始结构以识别这个标记。','muted'));
-  if(index===lastUser)reader.append(el('p','最后一条 user，可能包含插件附加内容。','location-note'));
-  const previous=messages[index-1],next=messages[index+1];
-  reader.append(el('small',`排列位置：${previous?`#${index} ${previous.role || '未知'}`:'列表起点'} → 当前 → ${next?`#${index+2} ${next.role || '未知'}`:'列表终点，等待模型生成下一条输出'}`,'muted'));
-  reader.append(el('pre',typeof message?.content==='string'?message.content:JSON.stringify(message?.content??message,null,2),'message-body'));
-  if(message?.tool_calls?.length)raw('这条 assistant 要求执行的工具',message.tool_calls,reader,true);
-  raw('这条消息的原始结构',message,reader);
+
+  if (visible.length) {
+    const directory = el('details', null, 'message-directory');
+    directory.append(el('summary', '消息目录 · ' + visible.length + ' 条'));
+    directory.dataset.readKey = 'input-directory';
+    const rows = el('div', null, 'message-directory-list');
+    directory.append(rows);
+    scrollTopButton(rows, '消息目录回到顶部');
+    const chat = el('div', null, 'input-chat');
+    chat.setAttribute('aria-label', '模型请求中的消息');
+    parent.append(directory, chat);
+
+    for (const {message, index} of visible) {
+      const role = Object.hasOwn(roles, message?.role) ? message.role : 'other';
+      const title = '#' + (index + 1) + ' · ' + (roles[role] || '采集标记');
+      const entry = el('article', null, 'input-message message-' + role);
+      entry.id = 'input-message-' + index;
+      entry.dataset.readKey = 'message-' + index;
+      entry.tabIndex = -1;
+      const row = button(title + (index === lastUser ? ' · 最后一条 user' : ''), () => {
+        entry.focus({preventScroll: true});
+        entry.scrollIntoView({block: 'start', behavior: 'instant'});
+      }, rows);
+      row.className = 'message-row';
+
+      const instruction = role === 'system' || role === 'developer';
+      let body = entry;
+      if (instruction) {
+        body = el('details', null, 'message-instruction');
+        body.append(el('summary', title));
+        entry.append(body);
+      } else {
+        const label = el('h3', title);
+        if (index === lastUser) label.append(el('small', '最后一条 user'));
+        body.append(label);
+      }
+
+      const content = message?.content;
+      const parts = Array.isArray(content) ? content : content == null ? [] : [content];
+      for (const part of parts) {
+        const capturedText = typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : null;
+        // Shorten the AstrNa history marker in the reader while preserving the snapshot.
+        const text = capturedText?.replace(
+          /^\[历史图片：已省略原始图像，仅保留占位符\]$/gm,
+          '[历史图片：已省略原始图像]',
+        ) ?? null;
+        if (text === null) {
+          raw(typeof part?.type === 'string' ? part.type : '结构化内容', part, body);
+          continue;
+        }
+        if (!text) continue;
+        // Keep long context skimmable while allowing the full text to be read in place.
+        const line = text.split('\n', 9);
+        const preview = line.length === 9 ? line.slice(0, 8).join('\n').slice(0, 640) : text.slice(0, 640);
+        if (!instruction && preview.length < text.length) {
+          const segment = el('div', null, 'message-segment');
+          const full = el('details', null, 'message-full');
+          const summary = el('summary');
+          summary.append(el('span', '展开这一段'), el('span', '收起这一段'));
+          full.append(summary);
+          segment.append(
+            el('div', preview + '…', 'message-copy message-preview'),
+            el('div', text, 'message-copy message-expanded'),
+            full,
+          );
+          body.append(segment);
+        } else {
+          body.append(el('div', text, 'message-copy'));
+        }
+      }
+
+      const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+      for (const call of calls) {
+        const name = call?.function?.name || call?.name || '未知工具';
+        raw('模型要求调用 · ' + name, call?.function?.arguments ?? call?.arguments ?? call, body);
+      }
+      if (!parts.length && !calls.length) {
+        body.append(el('div', typeof message === 'string' ? message : '无正文内容', 'muted'));
+      }
+      raw('本条消息的 JSON', message, body);
+      chat.append(entry);
+    }
+  } else {
+    hint(messages.length ? '没有符合筛选条件的消息。' : '本次快照没有输入消息。', parent);
+  }
   const response=trace.stages.find(s=>s.key==='model_response'&&dataOf(s).attempt_id===req.attempt_id);
   raw('本次调用生成的输出（不属于上面的输入列表）',response?dataOf(response).response:'尚未采集到对应响应',parent);
   const advanced=el('details',null,'advanced');advanced.append(el('summary','采集边界与完整原始数据'));parent.append(advanced);

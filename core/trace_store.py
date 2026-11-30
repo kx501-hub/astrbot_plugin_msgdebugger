@@ -134,13 +134,53 @@ class TraceStore:
             Up to 200 recent trace summaries.
         """
         with self.lock:
-            return [
-                {
-                    **{k: v for k, v in t.items() if k != "stages"},
-                    "stage_count": len(t["stages"]),
-                }
-                for t in reversed(self.traces.values())
-            ][:200]
+            summaries = []
+            for trace in reversed(list(self.traces.values())[-200:]):
+                stages = trace["stages"]
+                request_count = 0
+                plugin_changed = False
+                input_changed = False
+                has_response = False
+                has_preparation = False
+                for stage in stages:
+                    kind = stage["key"]
+                    if kind == "model_request":
+                        request_count += 1
+                    elif kind in {"llm_response", "model_response"}:
+                        has_response = True
+                    elif kind == "request_snapshot":
+                        has_preparation = True
+                    elif kind == "plugin_change" and not input_changed:
+                        data = next(
+                            (
+                                field.get("json")
+                                for field in stage.get("fields", [])
+                                if field.get("key") == "detail"
+                            ),
+                            None,
+                        )
+                        if not isinstance(data, dict):
+                            continue
+                        if data.get("changed"):
+                            plugin_changed = True
+                            before = data.get("before") or {}
+                            after = data.get("after") or {}
+                            input_changed |= any(
+                                before.get(key) != after.get(key)
+                                for key in ("message", "chain", "request", "agent_messages")
+                            )
+                summaries.append(
+                    {
+                        **{k: v for k, v in trace.items() if k != "stages"},
+                        "stage_count": len(stages),
+                        "request_count": request_count,
+                        "has_response": has_response,
+                        "has_preparation": has_preparation,
+                        "plugin_changed": plugin_changed,
+                        "input_changed": input_changed,
+                    }
+                )
+            return summaries
 
     def detail(self, trace_id: str) -> dict | None:
         """Read a detached trace.

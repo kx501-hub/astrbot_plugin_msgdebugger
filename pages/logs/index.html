@@ -3,22 +3,23 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>MsgDebugger</title>
+  <title>消息调试台</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
   <header>
-    <div><span class="eyebrow">MSGDEBUGGER</span><h1>透明调试台</h1></div>
+    <div><h1>消息调试台</h1></div>
     <div class="actions"><label><input id="auto" type="checkbox" checked /> 自动更新列表</label><button id="refresh">刷新</button></div>
   </header>
   <div id="notice" role="status" aria-live="polite"></div>
   <div class="workspace">
-    <aside>
+    <aside id="record-sidebar">
       <h2>对话记录</h2>
       <input id="search" type="search" placeholder="搜索群、私聊对象或内容" aria-label="搜索对话" />
       <p class="muted">按群 / 私聊分组 · 最近 200 条</p>
       <div id="traces"></div>
     </aside>
+    <button type="button" id="toggle-records" aria-controls="record-sidebar" aria-expanded="true">收起列表</button>
     <main>
       <div id="selection"></div>
       <nav id="tabs" aria-label="调试栏目"></nav>

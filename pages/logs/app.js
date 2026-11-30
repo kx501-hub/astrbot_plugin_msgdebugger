@@ -1,11 +1,11 @@
-import {el, card, raw, button, select, searchBox, hint, dataOf} from './ui.js';
+import {el, card, raw, button, select, searchBox, hint, dataOf, scrollTopButton} from './ui.js';
 import {requestSkills} from './skills.js';
 import {conversationGroup, buildJourney, overviewView, inputView} from './conversation.js';
 
 const bridge = window.AstrBotPluginPage;
 const tabs = [['overview','过程总览'],['input','模型输入'],['plugins','插件改动'],['tools','工具'],['skills','技能'],['compare','请求对比'],['usage','Token 与耗时'],['settings','复读与采集']];
 const labels = {inbound:'收到消息',request_snapshot:'准备模型请求',model_request:'请求模型',model_response:'模型返回',model_error:'模型请求异常',model_interrupted:'模型请求中断',plugin_change:'插件执行',tool_start:'调用工具',tool_end:'工具返回',llm_response:'代理输出',decorating:'发送前处理',sent:'发送通知',echo_start:'复读开始',echo_sent:'主动复读返回',echo_error:'复读失败',extension:'插件补充报告'};
-const state = {traces:[], trace:null, tab:'overview', attempt:0, runtime:{}, inventory:null, left:null, leftAttempt:0, scope:'base', changesOnly:true, groupOpen:new Map(), groupPages:new Map(), messageIndex:null, messagePage:0, inputFilter:'all', inputQuery:'', guideOpen:false, toolCatalogScope:'request', toolQuery:'', toolPage:0, toolStatusFilter:'all', skillCatalogScope:'request', skillQuery:'', skillPage:0, skillStatusFilter:'all'};
+const state = {traces:[], trace:null, tab:'overview', attempt:0, runtime:{}, inventory:null, left:null, leftAttempt:0, scope:'base', changesOnly:true, groupOpen:new Map(), groupPages:new Map(), inputView:'chat', inputFilter:'all', inputQuery:'', guideOpen:false, toolCatalogScope:'request', toolQuery:'', toolPage:0, toolStatusFilter:'all', skillCatalogScope:'request', skillQuery:'', skillPage:0, skillStatusFilter:'all'};
 let busy = false;
 let selectionVersion = 0;
 let compareSelectionVersion = 0;
@@ -42,7 +42,7 @@ async function choose(id) {
   if (version !== selectionVersion) return;
   if(state.trace?.id !== id) {
     compareSearch.query='';compareSearch.draft='';compareSearch.group='same';compareSearch.page=0;
-    state.tab='overview';state.attempt=0;state.messageIndex=null;state.messagePage=0;state.inputFilter='all';state.inputQuery='';state.toolCatalogScope='request';state.toolQuery='';state.toolPage=0;state.skillCatalogScope='request';state.skillQuery='';state.skillPage=0;
+    state.tab='overview';state.attempt=0;state.inputFilter='all';state.inputQuery='';state.toolCatalogScope='request';state.toolQuery='';state.toolPage=0;state.skillCatalogScope='request';state.skillQuery='';state.skillPage=0;
     state.left=null;
   }
   state.trace = result.trace;
@@ -69,7 +69,10 @@ async function refresh(updateSelected = false) {
 }
 
 function renderList() {
-  const node = document.querySelector('#traces'); node.replaceChildren();
+  const node = document.querySelector('#traces');
+  const sidebar = node.closest('aside');
+  const scrollTop = sidebar.scrollTop;
+  node.replaceChildren();
   const query = document.querySelector('#search').value.toLowerCase();
   const groups=new Map();
   for(const trace of state.traces) {
@@ -93,17 +96,37 @@ function renderList() {
     for(const trace of group.traces.slice(page*10,page*10+10)) {
       const item=button('',()=>choose(trace.id),details);
       item.className='trace'+(state.trace?.id===trace.id?' active':'');
-      item.append(el('strong',trace.summary||'无文本消息'),el('small',`${trace.started_at} · ${trace.sender_name||trace.sender_id}`));
+      const title = el('strong', trace.summary || '无文本消息');
+      const timestamp = trace.started_at + ' · ' + (trace.sender_name || trace.sender_id);
+      const meta = el('span', null, 'trace-meta');
+      meta.append(el('small', timestamp));
+      item.title = title.textContent + '\n' + timestamp;
+      if (trace.request_count || trace.has_response || trace.has_preparation) {
+        const label = trace.request_count ? '模型请求' : trace.has_response ? '模型输出' : '请求准备';
+        const status = el('span', label, 'badge');
+        status.title = trace.request_count ? '观测到 ' + trace.request_count + ' 次模型请求'
+          : trace.has_response ? '观测到模型输出' : '仅观测到请求准备';
+        status.setAttribute('aria-label', status.title);
+        meta.append(status);
+      }
+      if (trace.plugin_changed) {
+        const status = el('span', trace.input_changed ? '输入改动' : '插件改动', 'badge trace-tag-change');
+        status.title = trace.input_changed ? '插件执行期间输入有改动' : '插件执行期间有改动';
+        status.setAttribute('aria-label', status.title);
+        meta.append(status);
+      }
+      item.append(title, meta);
     }
   }
   if(!groups.size)node.append(el('p','没有符合条件的记录。发送消息后刷新。','muted'));
+  sidebar.scrollTop = scrollTop;
 }
 
 async function openView(key,attempt,target) {
   pendingTarget=target||null;
   if(Number.isInteger(attempt) && attempt!==state.attempt) {
     resetReading=true;
-    state.attempt=attempt;state.messageIndex=null;state.messagePage=0;state.inputFilter='all';state.inputQuery='';
+    state.attempt=attempt;state.inputFilter='all';state.inputQuery='';
     state.toolCatalogScope='request';state.toolPage=0;state.toolQuery='';
     state.skillCatalogScope='request';state.skillPage=0;state.skillQuery='';
   }
@@ -143,12 +166,13 @@ function render() {
   // Save by record, tab and request; stable data keys survive appended stages.
   if(renderedView) {
     const nodes=new Map([...content.querySelectorAll('[data-reading-key]')].map(node=>[node.dataset.readingKey,{open:node.tagName==='DETAILS'?node.open:undefined,top:node.scrollTop,left:node.scrollLeft}]));
-    readingViews.set(renderedView.key,{nodes,top:content.scrollTop,page:window.scrollY,messageIndex:renderedView.messageIndex});
+    readingViews.set(renderedView.key,{nodes,top:content.scrollTop,page:window.scrollY});
   }
   if(readingTrace!==state.trace?.id) { readingViews.clear();readingTrace=state.trace?.id; }
   const readingKey=JSON.stringify([state.trace?.id,state.tab,['input','tools','skills','compare'].includes(state.tab)?current()?.attempt_id:null,
     state.tab==='tools'?[state.toolCatalogScope,state.toolPage,state.toolQuery,state.toolStatusFilter]:
-    state.tab==='skills'?[state.skillCatalogScope,state.skillPage,state.skillQuery,state.skillStatusFilter]:null]);
+    state.tab==='skills'?[state.skillCatalogScope,state.skillPage,state.skillQuery,state.skillStatusFilter]:
+    state.tab==='input'?state.inputView:null]);
   if(resetReading) { readingViews.clear();resetReading=false; }
   const saved=readingViews.get(readingKey);
   if(readingViews.size>40)readingViews.delete(readingViews.keys().next().value);
@@ -163,7 +187,9 @@ function render() {
   const selection = document.querySelector('#selection'); selection.replaceChildren();
   if (state.trace) {
     const heading=el('div',null,'selection-heading');selection.append(heading);
-    heading.append(el('h2',state.trace.summary || '无文本消息'),el('small',`${conversationGroup(state.trace).label} · ${state.trace.started_at}`,'muted'));
+    const context = el('div', null, 'selection-context');
+    heading.append(context);
+    context.append(el('h2',state.trace.summary || '无文本消息'),el('small',`${conversationGroup(state.trace).label} · ${state.trace.started_at}`,'muted'));
     const actions = el('div',null,'toolbar selection-actions'); heading.append(actions);
     button('更新这条记录',() => choose(state.trace.id),actions);
     button('导出 / 脱敏预览',exportPreview,actions);
@@ -190,20 +216,20 @@ function render() {
   if (state.tab === 'usage') usage();
   if (state.tab === 'settings') settings();
   const counts=new Map();
-  for(const node of content.querySelectorAll('details,pre,.message-directory,.message-reader')) {
+  for(const node of content.querySelectorAll('details,pre,.message-directory-list')) {
     const base=JSON.stringify([node.closest('[data-read-key]')?.dataset.readKey||'',node.tagName,node.dataset.readKey||node.querySelector(':scope > summary')?.textContent||node.className]);
     const count=counts.get(base)||0;counts.set(base,count+1);
     node.dataset.readingKey=base+count;
     const previous=saved?.nodes.get(node.dataset.readingKey);
     if(node.tagName==='DETAILS'&&previous)node.open=previous.open;
   }
-  const view={key:readingKey,messageIndex:state.messageIndex};renderedView=view;
+  const view={key:readingKey};renderedView=view;
   const targetId=pendingTarget;pendingTarget=null;
   requestAnimationFrame(()=>{
     if(renderedView!==view)return;
     for(const node of content.querySelectorAll('[data-reading-key]')) {
       const previous=saved?.nodes.get(node.dataset.readingKey);
-      if(!previous || (node.classList.contains('message-directory')&&saved.messageIndex!==state.messageIndex))continue;
+      if(!previous)continue;
       node.scrollTop=previous.top;node.scrollLeft=previous.left;
     }
     content.scrollTop=saved?.top||0;
@@ -227,8 +253,6 @@ function input() {
 }
 
 function plugins() {
-  content.append(el('h2','插件改动 · 整条记录'));
-  raw('如何判断改动来源','这里对比插件运行前后的内容。变化发生在该插件执行期间，但嵌套调用或并发修改也可能参与；不能据此确定是哪一行代码造成的。补充报告由插件自行声明来源。',content);
   const row = el('div',null,'toolbar'); content.append(row);
   select('显示',[['changed','有改动或异常'],['all','所有已观测执行']],state.changesOnly?'changed':'all',v=>{state.changesOnly=v==='changed';render();},row);
   const stages = state.trace.stages.filter(s=>s.key==='extension'||(s.key==='plugin_change'&&(!state.changesOnly||dataOf(s).changed||dataOf(s).error)));
@@ -295,7 +319,7 @@ function tools() {
     if(execution.end&&execution.end.result!==undefined)raw('工具返回',execution.end.result,box);
     raw('原始采集数据',{start:execution.start,end:execution.end},box);
   }
-  content.append(el('h2',hasRequest&&state.toolCatalogScope==='request'?`工具目录 · 请求 ${state.attempt+1}`:'工具目录 · 当前注册'));
+  content.append(el('h2',hasRequest&&state.toolCatalogScope==='request'?`工具目录 · 请求 ${state.attempt+1}`:'工具目录 · 当前注册','tool-catalog-heading'));
   content.append(el('p',hasRequest&&state.toolCatalogScope==='request'?'当前请求提供给模型的工具；实际执行见上方记录。':'当前实时注册的工具目录，历史请求的工具以请求快照为准。','muted'));
   const catalogControls=el('div',null,'toolbar');content.append(catalogControls);
   requestPicker(catalogControls,true);
@@ -409,6 +433,7 @@ function compare() {
       button('下一页',()=>{compareSearch.page++;showMatches();},pager).disabled=compareSearch.page+1>=pages;
     }
     const records=el('div',null,pages>1?'compare-records paged':'compare-records');matches.append(records);
+    if(pages>1) scrollTopButton(records,'比较对象列表回到顶部');
     for(const trace of candidates.slice(compareSearch.page*8,compareSearch.page*8+8)) {
       const item=button('',async()=>{
         const version=++compareSelectionVersion;
@@ -529,7 +554,7 @@ function exportPreview() {
   content.append(el('h2','导出预览'));
   hint('已隐藏记录头部身份字段和部分常见密钥格式。正文、工具参数及路径仍可能包含个人信息，请检查后再分享。',content);
   raw('即将导出的内容',text,content,true);
-  const row=el('div',null,'toolbar');content.append(row);
+  const row=el('div',null,'toolbar export-actions');content.append(row);
   button('下载此 JSON',()=>{
     const url=URL.createObjectURL(new Blob([text],{type:'application/json'}));
     const link=el('a');link.href=url;link.download=`msgdebugger-${trace.id}.json`;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -537,8 +562,18 @@ function exportPreview() {
   button('返回',()=>render(),row);
 }
 
+scrollTopButton(document.querySelector('aside'), '对话记录回到顶部');
+scrollTopButton(content, '页面回到顶部', window.matchMedia('(max-width:650px)'));
+
+const recordsToggle = document.querySelector('#toggle-records');
+recordsToggle.onclick = () => {
+  const collapsed = document.body.classList.toggle('records-collapsed');
+  recordsToggle.setAttribute('aria-expanded', String(!collapsed));
+  recordsToggle.textContent = collapsed ? '展开列表' : '收起列表';
+};
+
 document.querySelector('#refresh').onclick=()=>refresh(true);
-document.querySelector('#search').oninput=()=>{state.groupPages.clear();renderList();};
+document.querySelector('#search').oninput=()=>{state.groupPages.clear();document.querySelector('aside').scrollTop=0;renderList();};
 render();
 try {
   if(bridge?.ready) await Promise.race([bridge.ready(),new Promise((_,reject)=>setTimeout(()=>reject(new Error('页面桥接初始化超时，请从插件 Pages 重新打开。')),12000))]);

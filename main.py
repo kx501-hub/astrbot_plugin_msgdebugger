@@ -81,6 +81,12 @@ class MsgDebuggerStar(Star):
             event: Incoming platform message.
         """
         if str(event.get_sender_id()) != str(event.get_self_id()):
+            if (
+                type(event).__module__.startswith("astrbot.core.platform.sources.")
+                and getattr(event, "event_kind", "message") == "message"
+                and not getattr(event, "notice_response", False)
+            ):
+                event.set_extra("_md_platform_message_seen", True)
             self.observer.emit(
                 event,
                 "inbound",
