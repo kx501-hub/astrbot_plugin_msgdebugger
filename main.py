@@ -82,7 +82,10 @@ class MsgDebuggerStar(Star):
         """
         if str(event.get_sender_id()) != str(event.get_self_id()):
             if (
-                type(event).__module__.startswith("astrbot.core.platform.sources.")
+                any(
+                    cls.__module__.startswith("astrbot.core.platform.sources.")
+                    for cls in type(event).__mro__
+                )
                 and getattr(event, "event_kind", "message") == "message"
                 and not getattr(event, "notice_response", False)
             ):

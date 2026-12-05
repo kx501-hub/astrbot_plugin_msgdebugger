@@ -305,10 +305,13 @@ class DebugObserver:
             if source == "plugin" and source_id:
                 return {"kind": "plugin", "source": source_id}
             return {"kind": "automation"}
+        # Newer AstrBot versions attach the prepared default request to the event.
+        # A false marker means AstrBot already consumed the default prompt.
+        default_prompt = event.get_extra("_default_event_prompt")
         if (
             main_agent
-            and event_request is None
             and event.get_extra("_md_platform_message_seen")
+            and (event_request is None or isinstance(default_prompt, bool))
         ):
             return {"kind": "user"}
         return {"kind": "unknown"}
