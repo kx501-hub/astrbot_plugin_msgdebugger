@@ -138,7 +138,7 @@ details { margin:4px 0; }
 .message-segment:not(:has(> .message-full[open])) > .message-expanded,
 .message-full[open] > summary > span:first-child,
 .message-full:not([open]) > summary > span:last-child { display:none; }
-.input-view-actions button[aria-pressed="true"] { border-color:var(--accent); color:var(--accent); background:var(--soft); }
+.input-view-actions button[aria-pressed="true"],.input-display-options button[aria-pressed="true"] { border-color:var(--accent); color:var(--accent); background:var(--soft); }
 .input-raw { max-height:none; }
 aside { overflow-anchor:none; }
 .diff-line { display:block; white-space:pre-wrap; overflow-wrap:anywhere; }

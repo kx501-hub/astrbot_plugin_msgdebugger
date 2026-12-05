@@ -112,6 +112,34 @@ function showThinking(parent, text) {
   return true;
 }
 
+function readableText(value, state) {
+  if (typeof value !== 'string') return value;
+  let text = value;
+  if (state.decodeUnicode) {
+    text = text.replace(/\\u([0-9a-f]{4})/gi, (_, code) => String.fromCharCode(parseInt(code, 16)));
+  }
+  if (state.collapseBase64) {
+    text = text.replace(/base64:\/\/([a-z0-9+/_-]+={0,2})/gi, (match, data) =>
+      data.length >= 64 ? `base64://[Base64 内容已折叠，${data.length} 字符]` : match,
+    );
+    text = text.replace(/data:([^;,\s]+);base64,([a-z0-9+/_-]+={0,2})/gi, (match, type, data) =>
+      data.length >= 64 ? `data:${type};base64,[Base64 内容已折叠，${data.length} 字符]` : match,
+    );
+    text = text.replace(/(^|[^a-z0-9+/_=-])([a-z0-9+/_-]{200,}={0,2})(?![a-z0-9+/_=-])/gi, (_, before, data) =>
+      `${before}[Base64 内容已折叠，${data.length} 字符]`,
+    );
+  }
+  return text;
+}
+
+function readableStructure(value, state) {
+  if (!state.decodeUnicode && !state.collapseBase64) return value;
+  const serialized = JSON.stringify(value, (_key, item) =>
+    typeof item === 'string' ? readableText(item, state) : item,
+  );
+  return serialized === undefined ? value : JSON.parse(serialized);
+}
+
 export function inputView(trace,req,state,parent,rerender,open) {
   const messages=Array.isArray(req?.messages)?req.messages:[];
   const lastUser=messages.reduce((found,m,i)=>m?.role==='user'?i:found,-1);
@@ -163,6 +191,21 @@ export function inputView(trace,req,state,parent,rerender,open) {
     parent.append(el('pre', JSON.stringify(snapshot, null, 2), 'input-raw'));
     return;
   }
+
+  const displayOptions = el('div', null, 'toolbar input-display-options');
+  displayOptions.append(el('span', '可读显示：', 'muted'));
+  for (const [key, enabledLabel, disabledLabel, title] of [
+    ['decodeUnicode', '解码 Unicode：开', '解码 Unicode：关', '将文本中的 \\uXXXX 转成字符；不修改原始 JSON。'],
+    ['collapseBase64', '折叠 Base64：开', '折叠 Base64：关', '长图片或媒体编码显示为占位说明；原始 JSON 保持不变。'],
+  ]) {
+    const toggle = button(state[key] ? enabledLabel : disabledLabel, () => {
+      state[key] = !state[key];
+      rerender();
+    }, displayOptions);
+    toggle.setAttribute('aria-pressed', String(state[key]));
+    toggle.title = title;
+  }
+  parent.append(displayOptions);
 
   if (lastUser >= 0) button('定位最后一条 user', () => {
     state.inputFilter = 'all';
@@ -233,10 +276,10 @@ export function inputView(trace,req,state,parent,rerender,open) {
 
       const content = message?.content;
       const parts = Array.isArray(content) ? content : content == null ? [] : [content];
-      let hasThinking = showThinking(body, message?.reasoning_content);
+      let hasThinking = showThinking(body, readableText(message?.reasoning_content ?? '', state));
       for (const part of parts) {
         if (part?.type === 'think' || typeof part?.think === 'string') {
-          hasThinking = showThinking(body, part.think ?? part.text) || hasThinking;
+          hasThinking = showThinking(body, readableText(part.think ?? part.text ?? '', state)) || hasThinking;
           continue;
         }
         const capturedText = typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : null;
@@ -246,10 +289,11 @@ export function inputView(trace,req,state,parent,rerender,open) {
           '[历史图片：已省略原始图像]',
         ) ?? null;
         if (text === null) {
-          raw(typeof part?.type === 'string' ? part.type : '结构化内容', part, body);
+          raw(typeof part?.type === 'string' ? part.type : '结构化内容', readableStructure(part, state), body);
           continue;
         }
         if (!text) continue;
+        const readable = readableText(text, state);
         // Keep long context skimmable while allowing the full text to be read in place.
         if (!instruction) {
           const segment = el('div', null, 'message-segment');
@@ -257,11 +301,11 @@ export function inputView(trace,req,state,parent,rerender,open) {
           const summary = el('summary');
           summary.append(el('span', '展开折叠部分'), el('span', '收起折叠部分'));
           full.append(summary);
-          const preview = el('div', text, 'message-copy message-preview');
-          const measure = el('div', text, 'message-copy message-measure');
+          const preview = el('div', readable, 'message-copy message-preview');
+          const measure = el('div', readable, 'message-copy message-measure');
           segment.append(
             preview,
-            el('div', text, 'message-copy message-expanded'),
+            el('div', readable, 'message-copy message-expanded'),
             full,
             measure,
           );
@@ -277,14 +321,14 @@ export function inputView(trace,req,state,parent,rerender,open) {
             measure.remove();
           });
         } else {
-          body.append(el('div', text, 'message-copy'));
+          body.append(el('div', readable, 'message-copy'));
         }
       }
 
       const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
       for (const call of calls) {
         const name = call?.function?.name || call?.name || '未知工具';
-        raw('模型要求调用 · ' + name, call?.function?.arguments ?? call?.arguments ?? call, body);
+        raw('模型要求调用 · ' + name, readableStructure(call?.function?.arguments ?? call?.arguments ?? call, state), body);
       }
       if (!parts.length && !calls.length && !hasThinking) {
         body.append(el('div', typeof message === 'string' ? message : '无正文内容', 'muted'));
@@ -304,8 +348,8 @@ export function inputView(trace,req,state,parent,rerender,open) {
       ? parts.map(part => typeof part?.text === 'string' ? part.text : '').join('')
       : '');
     const calls = Array.isArray(result?.tools_call_name) ? result.tools_call_name : [];
-    const hasThinking = showThinking(output, result?.reasoning_content);
-    if (reply) output.append(el('div', reply, 'message-copy'));
+    const hasThinking = showThinking(output, readableText(result?.reasoning_content ?? '', state));
+    if (reply) output.append(el('div', readableText(reply, state), 'message-copy'));
     if (calls.length) output.append(el('p', '模型要求调用 · ' + calls.join('、')));
     if (!reply && !calls.length && !hasThinking) output.append(el('p', '已采集到响应，可展开查看原始内容。', 'muted'));
     raw('原始响应 JSON', result, output);
