@@ -5,7 +5,7 @@ import {conversationGroup, buildJourney, overviewView, inputView} from './conver
 const bridge = window.AstrBotPluginPage;
 const tabs = [['overview','过程总览'],['input','模型输入'],['plugins','插件改动'],['tools','工具'],['skills','技能'],['compare','请求对比'],['usage','Token 与耗时'],['settings','复读与采集']];
 const labels = {inbound:'收到消息',request_snapshot:'准备模型请求',model_request:'请求模型',model_response:'模型返回',model_error:'模型请求异常',model_interrupted:'模型请求中断',plugin_change:'插件执行',tool_start:'调用工具',tool_end:'工具返回',llm_response:'代理输出',decorating:'发送前处理',sent:'发送通知',echo_start:'复读开始',echo_sent:'主动复读返回',echo_error:'复读失败',extension:'插件补充报告'};
-const state = {traces:[], trace:null, tab:'overview', attempt:0, runtime:{}, inventory:null, left:null, leftAttempt:0, scope:'base', changesOnly:true, groupOpen:new Map(), groupPages:new Map(), inputView:'chat', inputFilter:'all', inputQuery:'', guideOpen:false, toolCatalogScope:'request', toolQuery:'', toolPage:0, toolStatusFilter:'all', skillCatalogScope:'request', skillQuery:'', skillPage:0, skillStatusFilter:'all'};
+const state = {traces:[], trace:null, tab:'overview', attempt:0, runtime:{}, inventory:null, left:null, leftAttempt:0, scope:'base', changesOnly:true, groupOpen:new Map(), groupPages:new Map(), pinnedGroups:new Set(), inputView:'chat', inputFilter:'all', inputQuery:'', guideOpen:false, toolCatalogScope:'request', toolQuery:'', toolPage:0, toolStatusFilter:'all', skillCatalogScope:'request', skillQuery:'', skillPage:0, skillStatusFilter:'all'};
 let busy = false;
 let selectionVersion = 0;
 let compareSelectionVersion = 0;
@@ -55,8 +55,9 @@ async function refresh(updateSelected = false) {
   if (busy) return;
   busy = true;
   try {
-    const [listing, runtime] = await Promise.all([api('traces'),api('runtime')]);
+    const [listing, runtime, pins] = await Promise.all([api('traces'),api('runtime'),api('pins')]);
     state.traces = listing.traces || [];
+    state.pinnedGroups = new Set(pins.groups || []);
     state.runtime = runtime;
     renderList();
     if (!state.trace && state.traces.length) await choose(state.traces[0].id);
@@ -81,11 +82,25 @@ function renderList() {
     if(!groups.has(group.key))groups.set(group.key,{...group,traces:[]});
     groups.get(group.key).traces.push(trace);
   }
-  for(const group of groups.values()) {
+  const sortedGroups = [...groups.values()].sort((a,b) => Number(state.pinnedGroups.has(b.key))-Number(state.pinnedGroups.has(a.key)));
+  const defaultOpenGroupKey = sortedGroups.find(group => state.pinnedGroups.has(group.key))?.key
+    || (state.trace ? conversationGroup(state.trace).key : sortedGroups[0]?.key);
+  for(const group of sortedGroups) {
     const details=el('details',null,'conversation-group');
-    details.open=!!query || (state.groupOpen.get(group.key) ?? (state.trace?conversationGroup(state.trace).key===group.key:groups.keys().next().value===group.key));
+    details.open=!!query || (state.groupOpen.get(group.key) ?? group.key===defaultOpenGroupKey);
     details.ontoggle=()=>{state.groupOpen.set(group.key,details.open);};
-    const title=el('summary');title.append(el('strong',group.label),el('small',`${group.platform} · ${group.traces.length} 条记录`));details.append(title);node.append(details);
+    const title=el('summary');title.append(el('strong',group.label),el('small',`${group.platform} · ${group.traces.length} 条记录`));
+    details.append(title);
+    if(group.key.includes('group')) {
+      const pinned=state.pinnedGroups.has(group.key);
+      const pin=button(pinned?'取消':'置顶',async()=>{
+        const result=await api('pins',{key:group.key,pinned:!pinned});
+        state.pinnedGroups=new Set(result.groups||[]);renderList();
+      },details);
+      pin.className='pin-group';
+      pin.setAttribute('aria-pressed',String(pinned));
+    }
+    node.append(details);
     const page=Math.min(state.groupPages.get(group.key)||0,Math.ceil(group.traces.length/10)-1);
     if(group.traces.length>10) {
       const row=el('div',null,'toolbar record-pagination');details.append(row);

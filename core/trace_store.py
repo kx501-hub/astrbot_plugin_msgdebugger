@@ -199,3 +199,18 @@ class TraceStore:
         with self.lock:
             clear_file(self.path)
             self.traces.clear()
+
+    def pinned_groups(self) -> list[str]:
+        """Return pinned conversation group keys."""
+        with self.lock, sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS pinned_groups (key TEXT PRIMARY KEY)")
+            return [row[0] for row in db.execute("SELECT key FROM pinned_groups")]
+
+    def set_group_pinned(self, key: str, pinned: bool) -> None:
+        """Pin or unpin a conversation group."""
+        with self.lock, sqlite3.connect(self.path) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS pinned_groups (key TEXT PRIMARY KEY)")
+            if pinned:
+                db.execute("INSERT OR IGNORE INTO pinned_groups(key) VALUES (?)", (key,))
+            else:
+                db.execute("DELETE FROM pinned_groups WHERE key = ?", (key,))

@@ -1,6 +1,6 @@
 import {el, card, raw, button, select, searchBox, hint, dataOf, scrollTopButton} from './ui.js';
 
-const roles = {system:'system · 全局指令',developer:'developer · 应用指令',user:'user · 输入材料',assistant:'assistant · 模型发言',tool:'tool · 工具返回'};
+const roles = {system:'system',developer:'developer',user:'user',assistant:'assistant',tool:'tool'};
 
 export function conversationGroup(trace) {
   const platform = trace.platform_id || String(trace.umo || '').split(':')[0] || '未知平台';
@@ -62,13 +62,6 @@ export function overviewView(trace,parent,open) {
   if(changed.length) start.append(el('p',`这些插件执行期间有改动：${changed.join('、')}。`));
   const reply=final?._completion_text || (final?.result_chain?.chain || []).filter(p=>p.type==='Plain'||p.type==='plain'||p.text).map(p=>p.text||'').join('');
   if(reply) raw('最后观测到的模型回复',reply,start);
-  const sent=stages.some(s=>s.key==='sent'||s.key==='echo_sent');
-  start.append(el('p',sent?'已记录发送通知或主动发送返回，不代表对方已收到。':'尚未采集到发送通知或主动发送返回。','muted'));
-  const steps=el('div',null,'toolbar');start.append(steps);
-  button('① 看模型收到什么',()=>open('input',0),steps);
-  button('② 找哪个插件改了内容',()=>open('plugins'),steps);
-  button('③ 比较两次请求',()=>open('compare'),steps);
-  parent.append(el('p','按采集顺序展示，展开查看详情。','muted'));
   for(const block of blocks) {
     const detail=el('details',null,'flow-block');
     detail.id=`flow-${stages.indexOf(block.stages[0])}`;
@@ -109,6 +102,14 @@ export function overviewView(trace,parent,open) {
       raw(`${stage.at || ''} ${title}`,Object.keys(d).length?d:stage.fields,detail);
     }
   }
+}
+
+function showThinking(parent, text) {
+  if (typeof text !== 'string' || !text.trim()) return false;
+  const details = el('details', null, 'thinking-block');
+  details.append(el('summary', 'Thinking'), el('div', text, 'message-copy'));
+  parent.append(details);
+  return true;
 }
 
 export function inputView(trace,req,state,parent,rerender,open) {
@@ -232,7 +233,12 @@ export function inputView(trace,req,state,parent,rerender,open) {
 
       const content = message?.content;
       const parts = Array.isArray(content) ? content : content == null ? [] : [content];
+      let hasThinking = showThinking(body, message?.reasoning_content);
       for (const part of parts) {
+        if (part?.type === 'think' || typeof part?.think === 'string') {
+          hasThinking = showThinking(body, part.think ?? part.text) || hasThinking;
+          continue;
+        }
         const capturedText = typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : null;
         // Shorten the AstrNa history marker in the reader while preserving the snapshot.
         const text = capturedText?.replace(
@@ -245,20 +251,31 @@ export function inputView(trace,req,state,parent,rerender,open) {
         }
         if (!text) continue;
         // Keep long context skimmable while allowing the full text to be read in place.
-        const line = text.split('\n', 9);
-        const preview = line.length === 9 ? line.slice(0, 8).join('\n').slice(0, 640) : text.slice(0, 640);
-        if (!instruction && preview.length < text.length) {
+        if (!instruction) {
           const segment = el('div', null, 'message-segment');
           const full = el('details', null, 'message-full');
           const summary = el('summary');
-          summary.append(el('span', '展开这一段'), el('span', '收起这一段'));
+          summary.append(el('span', '展开折叠部分'), el('span', '收起折叠部分'));
           full.append(summary);
+          const preview = el('div', text, 'message-copy message-preview');
+          const measure = el('div', text, 'message-copy message-measure');
           segment.append(
-            el('div', preview + '…', 'message-copy message-preview'),
+            preview,
             el('div', text, 'message-copy message-expanded'),
             full,
+            measure,
           );
           body.append(segment);
+          requestAnimationFrame(() => {
+            if (!segment.isConnected) return;
+            const lineHeight = parseFloat(getComputedStyle(measure).lineHeight) || 20.8;
+            if (measure.getBoundingClientRect().height <= lineHeight * 15 + 1) {
+              preview.classList.remove('message-preview');
+              segment.querySelector('.message-expanded').remove();
+              full.remove();
+            }
+            measure.remove();
+          });
         } else {
           body.append(el('div', text, 'message-copy'));
         }
@@ -269,7 +286,7 @@ export function inputView(trace,req,state,parent,rerender,open) {
         const name = call?.function?.name || call?.name || '未知工具';
         raw('模型要求调用 · ' + name, call?.function?.arguments ?? call?.arguments ?? call, body);
       }
-      if (!parts.length && !calls.length) {
+      if (!parts.length && !calls.length && !hasThinking) {
         body.append(el('div', typeof message === 'string' ? message : '无正文内容', 'muted'));
       }
       raw('本条消息的 JSON', message, body);
@@ -278,8 +295,24 @@ export function inputView(trace,req,state,parent,rerender,open) {
   } else {
     hint(messages.length ? '没有符合筛选条件的消息。' : '本次快照没有输入消息。', parent);
   }
-  const response=trace.stages.find(s=>s.key==='model_response'&&dataOf(s).attempt_id===req.attempt_id);
-  raw('本次调用生成的输出（不属于上面的输入列表）',response?dataOf(response).response:'尚未采集到对应响应',parent);
+  const response = trace.stages.find(stage => stage.key === 'model_response' && dataOf(stage).attempt_id === req.attempt_id);
+  const output = card('本次模型输出', parent);
+  if (response) {
+    const result = dataOf(response).response;
+    const parts = result?.result_chain?.chain;
+    const reply = result?._completion_text || (Array.isArray(parts)
+      ? parts.map(part => typeof part?.text === 'string' ? part.text : '').join('')
+      : '');
+    const calls = Array.isArray(result?.tools_call_name) ? result.tools_call_name : [];
+    const hasThinking = showThinking(output, result?.reasoning_content);
+    if (reply) output.append(el('div', reply, 'message-copy'));
+    if (calls.length) output.append(el('p', '模型要求调用 · ' + calls.join('、')));
+    if (!reply && !calls.length && !hasThinking) output.append(el('p', '已采集到响应，可展开查看原始内容。', 'muted'));
+    raw('原始响应 JSON', result, output);
+  } else {
+    const failed = trace.stages.some(stage => ['model_error', 'model_interrupted'].includes(stage.key) && dataOf(stage).attempt_id === req.attempt_id);
+    output.append(el('p', failed ? '请求异常或中断，未采集到输出。' : '尚未采集到输出。', 'muted'));
+  }
   const advanced=el('details',null,'advanced');advanced.append(el('summary','采集边界与完整原始数据'));parent.append(advanced);
   hint('这是 Provider 转换前快照，不是最终 HTTP 报文。模型能力过滤和格式转换仍可能改变它；序号顺序准确反映此处采集的列表。历史 / 当前内容的真实来源需结合插件改动判断。',advanced);
   raw('额外内容（可能已包含在消息里）',req.extra_user_content_parts,advanced);

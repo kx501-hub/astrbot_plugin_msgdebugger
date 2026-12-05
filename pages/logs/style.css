@@ -36,6 +36,10 @@ aside>.muted { font-size:11px; margin:4px 0 10px; }
 .conversation-group>summary strong { color:var(--accent); }
 .conversation-group>summary strong,.conversation-group>summary small { display:block; }
 .conversation-group>summary small { padding-left:14px; color:var(--muted); font-weight:400; font-size:11px; }
+.conversation-group { position:relative; }
+.conversation-group>summary { padding-right:78px; }
+.pin-group { position:absolute; top:6px; right:6px; padding:2px 5px; font-size:11px; }
+.pin-group[aria-pressed="true"] { border-color:var(--accent); color:var(--accent); }
 .trace { display:block; width:100%; text-align:left; margin:2px 0; padding:6px 7px; border:1px solid transparent; overflow-wrap:anywhere; }
 .trace.active { background:var(--soft); border-color:var(--accent); }
 .trace strong,.trace small { display:block; }
@@ -123,6 +127,13 @@ details { margin:4px 0; }
 .input-message details { margin-block:2px; font-size:12px; }
 .input-message details:last-child { margin-bottom:0; }
 .message-copy { white-space:pre-wrap; line-height:1.6; font-size:13px; }
+.message-segment { position:relative; min-width:0; }
+.thinking-block { margin:3px 0; background:var(--bg); border-radius:4px; padding:2px 7px; }
+.thinking-block + .message-copy,
+.thinking-block + .message-segment,
+.thinking-block + details { margin-top:8px; }
+.message-preview { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:15; overflow:hidden; }
+.message-measure { position:absolute; left:0; right:0; width:auto; visibility:hidden; height:auto; max-height:none; pointer-events:none; }
 .message-segment:has(> .message-full[open]) > .message-preview,
 .message-segment:not(:has(> .message-full[open])) > .message-expanded,
 .message-full[open] > summary > span:first-child,

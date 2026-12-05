@@ -42,6 +42,19 @@ def register_trace_page_routes(
     async def list_traces() -> dict:
         return {"status": "ok", "data": {"traces": store.summaries()}}
 
+    async def pinned_groups() -> dict:
+        return {"status": "ok", "data": {"groups": store.pinned_groups()}}
+
+    async def update_pinned_group() -> dict:
+        from astrbot.api.web import request
+
+        body = await _read_json_body(request)
+        key = body.get("key")
+        if not isinstance(key, str) or len(key) > 512:
+            return {"status": "error", "message": "无效的群聊标识"}
+        store.set_group_pinned(key, bool(body.get("pinned")))
+        return await pinned_groups()
+
     async def trace_detail() -> dict:
         import difflib
 
@@ -182,6 +195,8 @@ def register_trace_page_routes(
         ["GET"],
         "MsgDebugger pipeline traces",
     )
+    register(f"{PAGE_PREFIX}/pins", pinned_groups, ["GET"], "Read pinned conversations")
+    register(f"{PAGE_PREFIX}/pins", update_pinned_group, ["POST"], "Pin a conversation")
     register(
         f"{PAGE_PREFIX}/traces/clear",
         clear_traces,
