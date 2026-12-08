@@ -17,6 +17,47 @@ const originLabel = request => ({
   automation: '任务唤醒',
 })[request.origin?.kind] || '发起来源未知';
 
+function changedMessageSources(trace, req, messages) {
+  const sources = new Map();
+  if (!req) return sources;
+  const requestStage = trace.stages.findIndex(stage =>
+    stage.key === 'model_request' && dataOf(stage).attempt_id === req?.attempt_id,
+  );
+  const observedStages = requestStage < 0 ? trace.stages : trace.stages.slice(0, requestStage);
+  const sameMessage = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+  for (const stage of observedStages) {
+    if (stage.key !== 'plugin_change') continue;
+    const change = dataOf(stage);
+    if (!change.changed || !change.source) continue;
+    const before = change.before || {};
+    const after = change.after || {};
+    const beforeMessages = Array.isArray(before.agent_messages) ? before.agent_messages : [];
+    const afterMessages = Array.isArray(after.agent_messages) ? after.agent_messages : [];
+    for (const changed of afterMessages) {
+      if (changed?.role !== 'user' || beforeMessages.some(item => sameMessage(item, changed))) continue;
+      const index = messages.findIndex(item => sameMessage(item, changed));
+      if (index >= 0) {
+        const names = sources.get(index) || new Set();
+        names.add(change.source);
+        sources.set(index, names);
+      }
+    }
+    if (before.message !== after.message && typeof after.message === 'string' && after.message.length >= 3) {
+      for (const [index, message] of messages.entries()) {
+        if (message?.role !== 'user') continue;
+        const content = Array.isArray(message.content)
+          ? message.content.map(part => typeof part === 'string' ? part : part?.text || '').join('\n')
+          : typeof message.content === 'string' ? message.content : '';
+        if (!content.includes(after.message)) continue;
+        const names = sources.get(index) || new Set();
+        names.add(change.source);
+        sources.set(index, names);
+      }
+    }
+  }
+  return sources;
+}
+
 export function buildJourney(trace) {
   const blocks=[];let attempt=-1;
   for(const stage of trace?.stages || []) {
@@ -143,6 +184,7 @@ function readableStructure(value, state) {
 export function inputView(trace,req,state,parent,rerender,open) {
   const messages=Array.isArray(req?.messages)?req.messages:[];
   const lastUser=messages.reduce((found,m,i)=>m?.role==='user'?i:found,-1);
+  const changedSources = changedMessageSources(trace, req, messages);
   const guide=el('details',null,'guide');
   guide.open=state.guideOpen;
   guide.ontoggle=()=>{state.guideOpen=guide.open;};
@@ -150,7 +192,7 @@ export function inputView(trace,req,state,parent,rerender,open) {
   guide.append(el('p','消息序号是一次请求中 messages 字段附带消息的排列顺序，不是模型调用次数；输入中的 assistant 包含历史回复或工具调用要求。'));
   guide.append(el('p','tools 是随请求发送的工具目录，模型在生成本次回复时就能看到，并非需要时才读取。工具定义通常也计入输入 Token。'));
   guide.append(el('p','extra_user_content_parts 是 AstrBot 内部字段，仅在内部使用。AstrBot 用它暂存引用内容、图片或插件附加文本等，并在组装请求时追加到 user 消息；不同 Provider 会负责转换成相应格式。因此原始快照里它可能与 messages 中的内容重复，分析或估算 Token 时不要重复计算。'));
-  guide.append(el('p','AstrBot 可能把时间、引用和插件附加内容拼进 user，因此最后一条 user 不一定等于原始消息。'));
+  guide.append(el('p','AstrBot 可能把时间、引用和插件附加内容拼进当前请求中的 user 消息，因此它不一定等于原始消息。'));
   const example=el('div',null,'example-flow');
   for(const text of ['system：你是简洁的助手','user：帮我查天气','assistant：要求调用 weather','tool：晴 28℃','本次输出：assistant'])example.append(el('span',text));
   guide.append(example,el('p','前四项是本次输入，最后一项是生成的输出。执行工具后再次请求模型时，工具调用要求和结果会作为上下文带回；实际排列以消息序号为准。'));
@@ -207,7 +249,7 @@ export function inputView(trace,req,state,parent,rerender,open) {
   }
   parent.append(displayOptions);
 
-  if (lastUser >= 0) button('定位最后一条 user', () => {
+  if (lastUser >= 0) button('定位最近的 user 消息', () => {
     state.inputFilter = 'all';
     state.inputQuery = '';
     return open('input', undefined, 'input-message-' + lastUser);
@@ -256,7 +298,7 @@ export function inputView(trace,req,state,parent,rerender,open) {
       entry.id = 'input-message-' + index;
       entry.dataset.readKey = 'message-' + index;
       entry.tabIndex = -1;
-      const row = button(title + (index === lastUser ? ' · 最后一条 user' : ''), () => {
+      const row = button(title, () => {
         entry.focus({preventScroll: true});
         entry.scrollIntoView({block: 'start', behavior: 'instant'});
       }, rows);
@@ -270,7 +312,8 @@ export function inputView(trace,req,state,parent,rerender,open) {
         entry.append(body);
       } else {
         const label = el('h3', title);
-        if (index === lastUser) label.append(el('small', '最后一条 user'));
+        const sources = [...(changedSources.get(index) || [])];
+        if (sources.length) label.append(el('small', sources.join('、')));
         body.append(label);
       }
 
