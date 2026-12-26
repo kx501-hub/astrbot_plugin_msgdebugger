@@ -19,44 +19,53 @@ const originLabel = request => ({
 
 function changedMessageSources(trace, req, messages) {
   const sources = new Map();
-  if (!req) return sources;
-  const requestStage = trace.stages.findIndex(stage =>
-    stage.key === 'model_request' && dataOf(stage).attempt_id === req?.attempt_id,
-  );
-  const observedStages = requestStage < 0 ? trace.stages : trace.stages.slice(0, requestStage);
-  const sameMessage = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-  for (const stage of observedStages) {
-    if (stage.key !== 'plugin_change') continue;
+  const candidates = new Set();
+  const indexes = new Map();
+  // Repeated text and quoted fragments cannot identify a particular history entry.
+  for (const [index, message] of messages.entries()) {
+    if (message?.role !== 'user') continue;
+    const parts = Array.isArray(message.content) ? message.content : [message.content];
+    const keys = [JSON.stringify(message.content)];
+    for (const part of parts) {
+      const text = typeof part === 'string' ? part : part?.text;
+      if (text?.trim?.()) keys.push(JSON.stringify(text));
+    }
+    for (const key of new Set(keys)) {
+      if (key) indexes.set(key, indexes.has(key) ? null : index);
+    }
+  }
+  for (const [stageIndex, stage] of trace.stages.entries()) {
     const change = dataOf(stage);
-    if (!change.changed || !change.source) continue;
-    const before = change.before || {};
-    const after = change.after || {};
-    const beforeMessages = Array.isArray(before.agent_messages) ? before.agent_messages : [];
-    const afterMessages = Array.isArray(after.agent_messages) ? after.agent_messages : [];
-    for (const changed of afterMessages) {
-      if (changed?.role !== 'user' || beforeMessages.some(item => sameMessage(item, changed))) continue;
-      const index = messages.findIndex(item => sameMessage(item, changed));
-      if (index >= 0) {
-        const names = sources.get(index) || new Set();
-        names.add(change.source);
-        sources.set(index, names);
+    if (stage.key === 'model_request' && change.attempt_id === req.attempt_id) break;
+    if (stage.key !== 'plugin_change' || !change.changed || !change.source || !change.before || !change.after) continue;
+    const {before, after} = change;
+    candidates.clear();
+    for (const [oldList, newList] of [[before.agent_messages, after.agent_messages],
+      [before.request?.contexts, after.request?.contexts]]) {
+      if (!Array.isArray(oldList) || !Array.isArray(newList)) continue;
+      const original = new Set(oldList.filter(item => item?.role === 'user').map(item => JSON.stringify(item.content)));
+      for (const item of newList) {
+        if (item?.role !== 'user') continue;
+        const key = JSON.stringify(item.content);
+        if (!original.has(key)) candidates.add(key);
       }
     }
-    if (before.message !== after.message && typeof after.message === 'string' && after.message.length >= 3) {
-      for (const [index, message] of messages.entries()) {
-        if (message?.role !== 'user') continue;
-        const content = Array.isArray(message.content)
-          ? message.content.map(part => typeof part === 'string' ? part : part?.text || '').join('\n')
-          : typeof message.content === 'string' ? message.content : '';
-        if (!content.includes(after.message)) continue;
-        const names = sources.get(index) || new Set();
-        names.add(change.source);
-        sources.set(index, names);
+    for (const [oldValue, value] of [[before.message, after.message],
+      [before.request?.prompt, after.request?.prompt]]) {
+      if (oldValue !== value && typeof oldValue === 'string' && typeof value === 'string' && value.trim()) {
+        candidates.add(JSON.stringify(value));
       }
+    }
+    for (const key of candidates) {
+      const index = indexes.get(key);
+      if (index == null) continue;
+      if (!sources.has(index)) sources.set(index, new Map());
+      sources.get(index).set(change.source, stageIndex);
     }
   }
   return sources;
 }
+
 
 export function buildJourney(trace) {
   const blocks=[];let attempt=-1;
@@ -227,95 +236,115 @@ function readableStructure(value, state) {
   return serialized === undefined ? value : JSON.parse(serialized);
 }
 
-export function inputView(trace,req,state,parent,rerender,open) {
-  const messages=Array.isArray(req?.messages)?req.messages:[];
-  const lastUser=messages.reduce((found,m,i)=>m?.role==='user'?i:found,-1);
-  const changedSources = changedMessageSources(trace, req, messages);
-  const guide=el('details',null,'guide');
-  guide.open=state.guideOpen;
-  guide.ontoggle=()=>{state.guideOpen=guide.open;};
-  guide.append(el('summary','如何读这份请求快照'));
-  guide.append(el('p','消息序号是一次请求中 messages 字段附带消息的排列顺序，不是模型调用次数；输入中的 assistant 包含历史回复或工具调用要求。'));
-  guide.append(el('p','tools 是随请求发送的工具目录，模型在生成本次回复时就能看到，并非需要时才读取。工具定义通常也计入输入 Token。'));
-  guide.append(el('p','extra_user_content_parts 是 AstrBot 内部字段，仅在内部使用。AstrBot 用它暂存引用内容、图片或插件附加文本等，并在组装请求时追加到 user 消息；不同 Provider 会负责转换成相应格式。因此原始快照里它可能与 messages 中的内容重复，分析或估算 Token 时不要重复计算。'));
-  guide.append(el('p','AstrBot 可能把时间、引用和插件附加内容拼进当前请求中的 user 消息，因此它不一定等于原始消息。'));
-  const example=el('div',null,'example-flow');
-  for(const text of ['system：你是简洁的助手','user：帮我查天气','assistant：要求调用 weather','tool：晴 28℃','本次输出：assistant'])example.append(el('span',text));
-  guide.append(example,el('p','前四项是本次输入，最后一项是生成的输出。执行工具后再次请求模型时，工具调用要求和结果会作为上下文带回；实际排列以消息序号为准。'));
-  parent.append(guide);
-  if(!req) {
-    hint('本记录没有逐轮请求快照。以下仅有插件钩子快照，不能补出完整调用顺序。',parent);
-    for(const stage of trace.stages.filter(s=>s.key==='request_snapshot'))raw('请求准备阶段的数据',dataOf(stage),parent);
+export function inputView(trace, req, state, parent, rerender, open) {
+  if (!req) {
+    const snapshots = trace.stages.filter(stage => stage.key === 'request_snapshot');
+    parent.append(el('div', snapshots.length
+      ? '只记录了请求准备阶段，可展开下方数据查看。'
+      : '这条记录没有模型输入快照。可以在过程总览中查看已记录的步骤。', 'empty'));
+    for (const stage of snapshots) raw('请求准备阶段的数据', dataOf(stage), parent);
     return;
   }
-  const top=el('div',null,'input-summary');
-  top.append(el('strong',`一次请求 · ${messages.length} 条输入消息 · ${req.tools?.length || 0} 个可用工具`));
-  top.append(el('span', originLabel(req), 'badge'));
-  parent.append(top);
-  const allRequests=trace.stages.filter(s=>s.key==='model_request'&&dataOf(s).attempt_id).map(dataOf);
-  const position=allRequests.findIndex(r=>r.attempt_id===req.attempt_id);
-  const previousMessages=allRequests[position-1]?.messages;
-  let common=0;
-  if(previousMessages) {
-    while(common<messages.length&&common<previousMessages.length&&JSON.stringify(messages[common])===JSON.stringify(previousMessages[common]))common++;
-    top.append(el('span',common===messages.length&&common===previousMessages.length?'与上一请求的消息列表相同。':`与上一请求相比：前 ${common} 条一致，后 ${messages.length-common} 条可能新增或变化。`,'muted'));
-  }
+  const messages = Array.isArray(req.messages) ? req.messages : [];
+  const lastUser = messages.findLastIndex(message => message?.role === 'user');
+  const previous = trace.stages.filter(s => s.key === 'model_request' && dataOf(s).attempt_id)
+    .map(dataOf)[state.attempt - 1]?.messages;
+  const top = parent.querySelector('.request-picker');
+  top.append(el('span', originLabel(req), 'muted'), el('span', messages.length + ' 条输入消息'));
+  const tools = button((req.tools?.length || 0) + ' 个工具', () => {
+    state.toolCatalogScope = 'request';
+    state.toolQuery = '';
+    state.toolStatusFilter = 'all';
+    state.toolPage = 0;
+    return open('tools', undefined, 'tool-catalog');
+  }, top);
+  tools.className = 'text-link';
+  tools.title = '查看这次请求提供给模型的工具';
+  const controls = el('div', null, 'reader-controls');
+  parent.append(controls);
   const shortcuts = el('div', null, 'toolbar input-view-actions');
-  parent.append(shortcuts);
-  const rawMode = state.inputView === 'json';
+  controls.append(shortcuts);
+  const modes = el('div', null, 'view-switch');
+  shortcuts.append(modes);
   for (const [mode, label] of [['chat', '对话视图'], ['json', '原始 JSON']]) {
     const toggle = button(label, () => {
       state.inputView = mode;
       rerender();
-    }, shortcuts);
+    }, modes);
     toggle.setAttribute('aria-pressed', String(state.inputView === mode));
   }
-  button('查看工具目录', () => open('tools'), shortcuts);
-
-  if (rawMode) {
-    hint('这是 AstrBot 转换为服务商格式前的采集快照。采集时省略或截断的内容会保留相应标记。', parent);
+  if (state.inputView === 'json') {
+    hint('这是 AstrBot 交给服务商适配器之前的请求快照。采集时省略或截断的内容会保留标记。', parent);
     const snapshot = {...req};
     delete snapshot.origin;
     parent.append(el('pre', JSON.stringify(snapshot, null, 2), 'input-raw'));
     return;
   }
 
-  const displayOptions = el('div', null, 'toolbar input-display-options');
-  displayOptions.append(el('span', '可读显示：', 'muted'));
-  for (const [key, enabledLabel, disabledLabel, title] of [
-    ['decodeUnicode', '解码 Unicode：开', '解码 Unicode：关', '将文本中的 \\uXXXX 转成字符；不修改原始 JSON。'],
-    ['collapseBase64', '折叠 Base64：开', '折叠 Base64：关', '长图片或媒体编码显示为占位说明；原始 JSON 保持不变。'],
-  ]) {
-    const toggle = button(state[key] ? enabledLabel : disabledLabel, () => {
-      state[key] = !state[key];
-      rerender();
-    }, displayOptions);
-    toggle.setAttribute('aria-pressed', String(state[key]));
-    toggle.title = title;
+  const jump = index => {
+    state.inputFilter = 'all';
+    state.inputQuery = '';
+    return open('input', undefined, 'input-message-' + index);
+  };
+  if (lastUser >= 0) button('最近的 user', () => jump(lastUser), shortcuts);
+  button('本次输出', () => open('input', undefined, 'model-output'), shortcuts);
+  if (Array.isArray(previous)) {
+    let common = 0;
+    while (common < Math.min(messages.length, previous.length)
+      && JSON.stringify(messages[common]) === JSON.stringify(previous[common])) common++;
+    if (common < messages.length) {
+      const label = common === previous.length
+        ? `新增 ${messages.length - common} 条` : `从 #${common + 1} 开始有变化`;
+      const change = button(label, () => jump(common), shortcuts);
+      change.title = '与上一次请求相比，定位到第一条新增或不同的消息';
+    } else {
+      shortcuts.append(el('small', common === previous.length ? '输入消息与上次相同' :
+        `比上次少了末尾 ${previous.length - common} 条消息`, 'muted'));
+    }
   }
-  parent.append(displayOptions);
-
-  if (lastUser >= 0) button('定位最近的 user 消息', () => {
-    state.inputFilter = 'all';
-    state.inputQuery = '';
-    return open('input', undefined, 'input-message-' + lastUser);
-  }, shortcuts);
-  if (previousMessages && common < messages.length) button('定位新增 / 变化', () => {
-    state.inputFilter = 'all';
-    state.inputQuery = '';
-    return open('input', undefined, 'input-message-' + common);
-  }, shortcuts);
-
   const filters = el('div', null, 'toolbar input-filters');
-  parent.append(filters);
-  select('消息范围', [['all', '全部'], ['instructions', 'system / developer'], ['user', 'user'], ['assistant', 'assistant'], ['tool', 'tool']], state.inputFilter, value => {
+  controls.append(filters);
+  const range = select('', [['all','全部角色'], ['instructions','系统指令'], ['user','user'],
+    ['assistant','assistant'], ['tool','tool']], state.inputFilter, value => {
     state.inputFilter = value;
     rerender();
   }, filters);
-  searchBox('搜索消息内容', state.inputQuery, value => {
+  range.setAttribute('aria-label', '筛选消息角色');
+  searchBox('搜索消息', state.inputQuery, value => {
     state.inputQuery = value;
     rerender();
   }, filters);
+  const options = el('div', null, 'toolbar input-display-options');
+  controls.append(options);
+  for (const [key, name, title] of [
+    ['decodeUnicode', '解码 Unicode', '将文字中的 Unicode 转义序列转换为可读字符'],
+    ['collapseBase64', '折叠 Base64', '隐藏较长的媒体编码，可在原始 JSON 中查看已采集的原文'],
+  ]) {
+    const label = el('label');
+    const checkbox = el('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = state[key];
+    checkbox.onchange = () => { state[key] = checkbox.checked; rerender(); };
+    label.title = title;
+    label.append(checkbox, name);
+    options.append(label);
+  }
+  const guide = el('details', null, 'guide');
+  guide.append(el('summary', '阅读说明'));
+  const explanation = el('div');
+  explanation.append(el('p', '模型按序号读取 messages 里的消息。#50 表示第 50 条输入。下方的“本次模型输出”才是这次生成的回复。'));
+  const example = el('div', null, 'example-flow');
+  for (const text of ['system 设定规则','user 询问天气','assistant 要求调用工具','tool 返回天气','本次输出']) {
+    example.append(el('span', text));
+  }
+  explanation.append(example, el('p', 'system 和 developer 提供指令。user 可能含时间、引用和插件补充的内容。assistant 可以是过去的回复或工具调用请求，tool 是工具返回的结果。'));
+  explanation.append(el('p', 'tools 是本次提供给模型的工具定义，通常会计入输入 Token。模型是否执行了工具，请看“工具”里的执行记录。'));
+  explanation.append(el('p', 'extra_user_content_parts 是 AstrBot 暂存图片、引用等附加内容的字段。它们可能已合并进 user，估算用量时请勿重复计算。'));
+  explanation.append(el('p', '消息旁的插件名来自本条记录中能匹配的改动快照。点击可查看改动前后内容。显示选项只影响阅读，原始 JSON 保持原样。'));
+  guide.append(explanation);
+  controls.append(guide);
+
+  const changedSources = changedMessageSources(trace, req, messages);
 
   const query = state.inputQuery.toLowerCase();
   const visible = messages.map((message, index) => ({message, index})).filter(({message}) => {
@@ -323,9 +352,19 @@ export function inputView(trace,req,state,parent,rerender,open) {
     const matchesRole = state.inputFilter === 'all' || (state.inputFilter === 'instructions'
       ? ['system', 'developer'].includes(role)
       : role === state.inputFilter);
-    return matchesRole && (!query || JSON.stringify(message).toLowerCase().includes(query));
+    if (!matchesRole || !query) return matchesRole;
+    return JSON.stringify(message).toLowerCase().includes(query)
+      || (state.decodeUnicode && JSON.stringify(readableStructure(message, state)).toLowerCase().includes(query));
   });
 
+  // Measure the rendered text again when the sidebar or viewport changes its width.
+  const messageSizes = new ResizeObserver(entries => {
+    for (const {target} of entries) {
+      const full = target.nextElementSibling;
+      const limit = parseFloat(getComputedStyle(target).lineHeight) * 15;
+      full.hidden = target.scrollHeight <= limit + 1;
+    }
+  });
   if (visible.length) {
     const directory = el('details', null, 'message-directory');
     directory.append(el('summary', '消息目录 · ' + visible.length + ' 条'));
@@ -344,11 +383,19 @@ export function inputView(trace,req,state,parent,rerender,open) {
       entry.id = 'input-message-' + index;
       entry.dataset.readKey = 'message-' + index;
       entry.tabIndex = -1;
+      const content = message?.content;
+      const parts = Array.isArray(content) ? content : content == null ? [] : [content];
+      const excerpt = parts.find(part => typeof part === 'string' || typeof part?.text === 'string');
+      const snippet = readableText(typeof excerpt === 'string' ? excerpt : excerpt?.text || '', state);
       const row = button(title, () => {
-        entry.focus({preventScroll: true});
-        entry.scrollIntoView({block: 'start', behavior: 'instant'});
+        const instruction = entry.querySelector('.message-instruction');
+        if (instruction) instruction.open = true;
+        entry.focus({preventScroll:true});
+        entry.scrollIntoView({block:'start', behavior:'instant'});
       }, rows);
       row.className = 'message-row';
+      row.append(el('span', snippet.trim().slice(0,90) || message?.tool_calls?.[0]?.function?.name
+        || parts[0]?.type || '', 'muted'));
 
       const instruction = role === 'system' || role === 'developer';
       let body = entry;
@@ -358,13 +405,15 @@ export function inputView(trace,req,state,parent,rerender,open) {
         entry.append(body);
       } else {
         const label = el('h3', title);
-        const sources = [...(changedSources.get(index) || [])];
-        if (sources.length) label.append(el('small', sources.join('、')));
+        for (const [name, stage] of changedSources.get(index) || []) {
+          const source = button(name, () => open('plugins', undefined, 'plugin-' + stage), label);
+          source.className = 'text-link';
+          source.title = '查看 ' + name + ' 的改动';
+        }
         body.append(label);
       }
 
-      const content = message?.content;
-      const parts = Array.isArray(content) ? content : content == null ? [] : [content];
+
       let hasThinking = showThinking(body, readableText(message?.reasoning_content ?? '', state));
       for (const part of parts) {
         if (part?.type === 'think' || typeof part?.think === 'string') {
@@ -383,36 +432,22 @@ export function inputView(trace,req,state,parent,rerender,open) {
         }
         if (!text) continue;
         const readable = readableText(text, state);
-        // Keep long context skimmable while allowing the full text to be read in place.
-        if (!instruction) {
-          const segment = el('div', null, 'message-segment');
-          const full = el('details', null, 'message-full');
-          const summary = el('summary');
-          summary.append(el('span', '展开折叠部分'), el('span', '收起折叠部分'));
-          full.append(summary);
-          const preview = el('div', readable, 'message-copy message-preview');
-          const measure = el('div', readable, 'message-copy message-measure');
-          segment.append(
-            preview,
-            el('div', readable, 'message-copy message-expanded'),
-            full,
-            measure,
-          );
-          body.append(segment);
-          requestAnimationFrame(() => {
-            if (!segment.isConnected) return;
-            const lineHeight = parseFloat(getComputedStyle(measure).lineHeight) || 20.8;
-            if (measure.getBoundingClientRect().height <= lineHeight * 15 + 1) {
-              preview.classList.remove('message-preview');
-              segment.querySelector('.message-expanded').remove();
-              full.remove();
-            }
-            measure.remove();
-          });
-        } else {
+        if (instruction) {
           body.append(el('div', readable, 'message-copy'));
+          continue;
         }
+        const segment = el('div', null, 'message-segment');
+        const copy = el('div', readable, 'message-copy');
+        const full = el('details', null, 'message-full');
+        const summary = el('summary');
+        summary.append(el('span', '展开全文'), el('span', '收起全文'));
+        full.append(summary);
+        full.hidden = true;
+        segment.append(copy, full);
+        body.append(segment);
+        messageSizes.observe(copy);
       }
+
 
       const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
       for (const call of calls) {
@@ -430,6 +465,7 @@ export function inputView(trace,req,state,parent,rerender,open) {
   }
   const response = trace.stages.find(stage => stage.key === 'model_response' && dataOf(stage).attempt_id === req.attempt_id);
   const output = card('本次模型输出', parent);
+  output.id = 'model-output';
   if (response) {
     const result = dataOf(response).response;
     const parts = result?.result_chain?.chain;
@@ -450,4 +486,5 @@ export function inputView(trace,req,state,parent,rerender,open) {
   hint('这是 Provider 转换前快照，不是最终 HTTP 报文。模型能力过滤和格式转换仍可能改变它；序号顺序准确反映此处采集的列表。历史 / 当前内容的真实来源需结合插件改动判断。',advanced);
   raw('额外内容（可能已包含在消息里）',req.extra_user_content_parts,advanced);
   raw('完整请求快照',req,advanced);
+  return () => messageSizes.disconnect();
 }

@@ -17,7 +17,7 @@ let renderedView = null;
 let readingTrace = null;
 let resetReading = false;
 let pendingTarget = null;
-const compareSearch = {query:'', draft:'', group:'same', page:0};
+const compareSearch = {query:'', group:'same', page:0, open:false, manual:false, loading:false};
 const content = document.querySelector('#content');
 const requests = trace => (trace?.stages || []).filter(s => s.key === 'model_request' && dataOf(s).attempt_id).map(dataOf);
 const current = () => requests(state.trace)[state.attempt];
@@ -40,13 +40,16 @@ async function api(path, body) {
 
 async function choose(id, fromList = false) {
   const version = ++selectionVersion;
-  ++compareSelectionVersion;
+  if (state.trace?.id !== id) {
+    ++compareSelectionVersion;
+    compareSearch.loading = false;
+  }
   loadingDetail = true;
   try {
     const result = await api('detail', {id});
     if (version !== selectionVersion) return;
     if (state.trace?.id !== id) {
-      Object.assign(compareSearch, {query:'', group:'same', page:0, open:false});
+      Object.assign(compareSearch, {query:'', group:'same', page:0, open:false, manual:false, loading:false});
       Object.assign(state, {
         tab:'overview', attempt:0, inputFilter:'all', inputQuery:'', left:null,
         toolCatalogScope:'request', toolPage:0, toolQuery:'', toolStatusFilter:'all',
@@ -194,6 +197,9 @@ async function openView(key,attempt,target) {
   pendingTarget=target||null;
   if(Number.isInteger(attempt) && attempt!==state.attempt) {
     resetReading=true;
+    ++compareSelectionVersion;
+    compareSearch.loading = false;
+    if (!compareSearch.manual) state.left = null;
     state.attempt=attempt;state.inputFilter='all';state.inputQuery='';
     state.toolCatalogScope='request';state.toolPage=0;state.toolQuery='';
     state.skillCatalogScope='request';state.skillPage=0;state.skillQuery='';
@@ -203,29 +209,49 @@ async function openView(key,attempt,target) {
 
 async function changeTab(key) {
   state.tab = key;
+  if (key === 'compare' && !state.left && current() && !compareSearch.loading) {
+    if (state.attempt > 0) {
+      state.left = state.trace;
+      state.leftAttempt = state.attempt - 1;
+    } else {
+      const index = state.traces.findIndex(t => t.id === state.trace.id);
+      const group = conversationGroup(state.trace).key;
+      const previous = index < 0 ? null : state.traces.slice(index + 1).find(t =>
+        t.request_count > 0 && conversationGroup(t).key === group);
+      if (previous) {
+        const version = ++compareSelectionVersion;
+        compareSearch.loading = true;
+        render();
+        try {
+          const {trace} = await api('detail', {id:previous.id});
+          if (version !== compareSelectionVersion) return;
+          state.left = trace;
+          state.leftAttempt = Math.max(0, requests(trace).length - 1);
+        } finally {
+          if (version === compareSelectionVersion) {
+            compareSearch.loading = false;
+            if (state.tab === key) render();
+          }
+        }
+        return;
+      }
+      compareSearch.open = true;
+    }
+  }
   render();
   if (['tools','skills'].includes(key) && !state.inventory) {
     state.inventory = await api('inventory');
     if (state.tab === key) render();
   }
-  if (key === 'compare' && !state.left && state.trace) {
-    const version=++compareSelectionVersion;
-    const idx = state.traces.findIndex(t => t.id === state.trace.id);
-    const previous = state.traces.slice(idx + 1).find(t => t.umo === state.trace.umo);
-    const left=previous?(await api('detail', {id:previous.id})).trace:state.trace;
-    if(version!==compareSelectionVersion)return;
-    state.left=left;
-    state.leftAttempt = Math.max(0, requests(state.left).length - 1);
-    if (state.tab === key) render();
-  }
 }
+
 
 function requestPicker(parent,inline=false) {
   const list = requests(state.trace);
   if (!list.length) {
     return;
   }
-  const row = inline?parent:el('div',null,'toolbar');
+  const row = inline ? parent : el('div', null, 'toolbar request-picker');
   if(!inline)parent.append(row);
   select('模型请求',list.map((r,i) => [String(i),`第 ${i+1} 次 · ${r.provider || '未知提供商'} · ${r.model || '默认模型'}`]),String(state.attempt),v => openView(state.tab,Number(v)),row);
 }
@@ -233,6 +259,7 @@ function requestPicker(parent,inline=false) {
 function render() {
   // Save by record, tab and request; stable data keys survive appended stages.
   if(renderedView) {
+    renderedView.cleanup?.();
     const nodes=new Map([...content.querySelectorAll('[data-reading-key]')].map(node=>[node.dataset.readingKey,{open:node.tagName==='DETAILS'?node.open:undefined,top:node.scrollTop,left:node.scrollLeft}]));
     readingViews.set(renderedView.key,{nodes,top:content.scrollTop,page:window.scrollY});
   }
@@ -300,16 +327,17 @@ function render() {
     return;
   }
   const views = {overview, input, plugins, tools, skills, compare, usage, settings};
-  views[state.tab]();
+  const cleanup = views[state.tab]();
   const counts=new Map();
   for(const node of content.querySelectorAll('details,pre,.message-directory-list')) {
     const base=JSON.stringify([node.closest('[data-read-key]')?.dataset.readKey||'',node.tagName,node.dataset.readKey||node.querySelector(':scope > summary')?.textContent||node.className]);
     const count=counts.get(base)||0;counts.set(base,count+1);
     node.dataset.readingKey=base+count;
     const previous=saved?.nodes.get(node.dataset.readingKey);
-    if(node.tagName==='DETAILS'&&previous)node.open=previous.open;
+    if (node.tagName === 'DETAILS' && previous && !node.classList.contains('compare-picker')) node.open = previous.open;
   }
-  const view={key:readingKey};renderedView=view;
+  const view = {key:readingKey, cleanup};
+  renderedView = view;
   const targetId=pendingTarget;pendingTarget=null;
   requestAnimationFrame(()=>{
     if(renderedView!==view)return;
@@ -336,7 +364,7 @@ function overview() {
 
 function input() {
   requestPicker(content);
-  inputView(state.trace,current(),state,content,render,openView);
+  return inputView(state.trace,current(),state,content,render,openView);
 }
 
 function plugins() {
@@ -410,7 +438,10 @@ function tools() {
     if(execution.end&&execution.end.result!==undefined)raw('工具返回',execution.end.result,box);
     raw('原始采集数据',{start:execution.start,end:execution.end},box);
   }
-  content.append(el('h2',hasRequest&&state.toolCatalogScope==='request'?`工具目录 · 请求 ${state.attempt+1}`:'工具目录 · 当前注册','tool-catalog-heading'));
+  const catalogTitle = el('h2', hasRequest && state.toolCatalogScope === 'request'
+    ? `工具目录 · 请求 ${state.attempt + 1}` : '工具目录 · 当前注册', 'tool-catalog-heading');
+  catalogTitle.id = 'tool-catalog';
+  content.append(catalogTitle);
   content.append(el('p',hasRequest&&state.toolCatalogScope==='request'?'当前请求提供给模型的工具；实际执行见上方记录。':'当前实时注册的工具目录，历史请求的工具以请求快照为准。','muted'));
   const catalogControls=el('div',null,'toolbar');content.append(catalogControls);
   requestPicker(catalogControls,true);
@@ -494,74 +525,152 @@ function skills() {
 }
 
 function compare() {
-  requestPicker(content);
-  content.append(el('p','默认比较同一会话的上一条记录，也可手动选择。','muted'));
-  raw('比较范围说明','“提示词与工具”包含 system / developer、工具和额外内容。注入 user 消息里的指令，需要选择“全部内容”查看。',content);
-  const picker=el('details',null,'card');
-  picker.open=compareSearch.open!==false;
-  const pickerTitle=el('summary','查找比较对象');picker.append(pickerTitle);content.append(picker);
-  picker.ontoggle=()=>{compareSearch.open=picker.open;};
-  const filters=el('div',null,'toolbar compare-filters');picker.append(filters);
-  const groups=new Map(state.traces.map(trace=>{const group=conversationGroup(trace);return [group.key,`${group.label} · ${group.platform}`];}));
-  select('会话',[['same','当前会话'],['all','全部会话'],...groups],compareSearch.group,value=>{compareSearch.group=value;compareSearch.page=0;render();},filters);
-  searchBox('搜索消息摘要、发送者或时间',compareSearch.query,value=>{compareSearch.query=value;compareSearch.page=0;render();},filters);
-  button('当前这条记录',()=>{++compareSelectionVersion;state.left=state.trace;state.leftAttempt=0;render();},filters);
-  const matches=el('div',null,'compare-matches');picker.append(matches);
-  // Update only the result list so typing keeps keyboard focus.
-  const showMatches=()=>{
+  if (!current()) {
+    content.append(el('div', '当前记录没有模型请求可供对比。请在对话记录中选择带有“请求”标记的消息。', 'empty'));
+    return;
+  }
+  const baseline = requests(state.left);
+  const sides = el('div', null, 'compare-sides');
+  content.append(sides);
+  const origin = card('基准请求', sides);
+  const target = card('当前请求', sides);
+  for (const [box, trace] of [[origin, state.left], [target, state.trace]]) {
+    if (!trace) {
+      box.append(el('p', compareSearch.loading ? '正在读取上一条记录…' : '没有更早的可用请求，请选择基准记录。', 'muted'));
+      continue;
+    }
+    const title = el('p', trace.summary || '无文本消息', 'compare-title');
+    title.title = title.textContent;
+    box.append(title, el('small', [conversationGroup(trace).label, trace.sender_name, trace.started_at].filter(Boolean).join(' · '), 'muted'));
+  }
+  if (baseline.length) {
+    const row = el('div', null, 'toolbar');
+    origin.append(row);
+    select('模型请求', baseline.map((r,i) => [String(i), `第 ${i + 1} 次 · ${r.provider || '未知提供商'} · ${r.model || '默认模型'}`]),
+      String(state.leftAttempt), v => {
+        state.leftAttempt = Number(v);
+        compareSearch.manual = true;
+        ++compareSelectionVersion;
+        render();
+      }, row);
+  }
+  requestPicker(target);
+  const picker = el('details', null, 'card compare-picker');
+  picker.open = !!compareSearch.open;
+  picker.append(el('summary', state.left ? '更换基准记录' : '选择基准记录'));
+  content.append(picker);
+  picker.ontoggle = () => { if (picker.isConnected) compareSearch.open = picker.open; };
+  const filters = el('div', null, 'toolbar compare-filters');
+  picker.append(filters);
+  const comparable = state.traces.filter(t => t.request_count !== 0);
+  const groups = new Map(comparable.map(trace => {
+    const group = conversationGroup(trace);
+    return [group.key, `${group.label} · ${group.platform}`];
+  }));
+  groups.delete(conversationGroup(state.trace).key);
+  select('会话', [['same','当前会话'], ['all','全部会话'], ...groups], compareSearch.group, value => {
+    compareSearch.group = value;
+    compareSearch.page = 0;
+    render();
+  }, filters);
+  searchBox('搜索消息、发送者或时间', compareSearch.query, value => {
+    compareSearch.query = value;
+    compareSearch.page = 0;
+    render();
+  }, filters);
+  const matches = el('div', null, 'compare-matches');
+  picker.append(matches);
+  const showMatches = () => {
     matches.replaceChildren();
-    const query=compareSearch.query.trim().toLowerCase();
-    const candidates=state.traces.filter(trace=>{
-      const group=conversationGroup(trace);
-      const groupKey=compareSearch.group==='same'?conversationGroup(state.trace).key:compareSearch.group;
-      return (groupKey==='all'||group.key===groupKey)&&`${trace.summary||''} ${trace.started_at||''} ${trace.sender_name||''} ${trace.sender_id||''} ${group.label} ${group.platform}`.toLowerCase().includes(query);
+    const query = compareSearch.query.trim().toLowerCase();
+    const groupKey = compareSearch.group === 'same' ? conversationGroup(state.trace).key : compareSearch.group;
+    const candidates = comparable.filter(trace => {
+      const group = conversationGroup(trace);
+      return (groupKey === 'all' || group.key === groupKey) &&
+        [trace.summary, trace.started_at, trace.sender_name, trace.sender_id, group.label, group.platform]
+          .join(' ').toLowerCase().includes(query);
     });
-    const pages=Math.max(1,Math.ceil(candidates.length/8));compareSearch.page=Math.min(compareSearch.page,pages-1);
-    matches.append(el('small',`匹配 ${candidates.length} 条已加载记录 · 第 ${compareSearch.page+1} / ${pages} 页`,'muted'));
-    if(pages>1) {
-      const pager=el('div',null,'toolbar record-pagination');matches.append(pager);
-      button('上一页',()=>{compareSearch.page--;showMatches();},pager).disabled=compareSearch.page===0;
-      button('下一页',()=>{compareSearch.page++;showMatches();},pager).disabled=compareSearch.page+1>=pages;
+    const pages = Math.max(1, Math.ceil(candidates.length / 8));
+    compareSearch.page = Math.min(compareSearch.page, pages - 1);
+    if (pages > 1) {
+      const pager = el('div', null, 'toolbar record-pagination');
+      matches.append(pager);
+      button('上一页', () => { compareSearch.page--; showMatches(); }, pager).disabled = !compareSearch.page;
+      pager.append(el('small', `${compareSearch.page + 1} / ${pages} · ${candidates.length} 条`, 'muted'));
+      button('下一页', () => { compareSearch.page++; showMatches(); }, pager).disabled = compareSearch.page + 1 >= pages;
     }
-    const records=el('div',null,pages>1?'compare-records paged':'compare-records');matches.append(records);
-    if(pages>1) scrollTopButton(records,'比较对象列表回到顶部');
-    for(const trace of candidates.slice(compareSearch.page*8,compareSearch.page*8+8)) {
-      const item=button('',async()=>{
-        const version=++compareSelectionVersion;
-        const left=(await api('detail',{id:trace.id})).trace;
-        if(version!==compareSelectionVersion)return;
-        state.left=left;state.leftAttempt=0;
-        if(state.tab==='compare')render();
-      },records);
-      item.className='compare-record'+(state.left?.id===trace.id?' active':'');
-      item.setAttribute('aria-pressed',String(state.left?.id===trace.id));
-      item.append(el('strong',trace.summary||'无文本消息'),el('small',`${trace.started_at||''} · ${conversationGroup(trace).label} · ${trace.sender_name||trace.sender_id||''}${trace.id===state.trace.id?' · 当前记录':''}`));
+    const records = el('div', null, pages > 1 ? 'compare-records paged' : 'compare-records');
+    matches.append(records);
+    if (pages > 1) scrollTopButton(records, '比较对象列表回到顶部');
+    for (const trace of candidates.slice(compareSearch.page * 8, compareSearch.page * 8 + 8)) {
+      const same = trace.id === state.trace.id;
+      const item = button('', async () => {
+        const version = ++compareSelectionVersion;
+        const left = same ? state.trace : (await api('detail', {id:trace.id})).trace;
+        if (version !== compareSelectionVersion) return;
+        state.left = left;
+        state.leftAttempt = same ? (state.attempt > 0 ? state.attempt - 1 : 1) : Math.max(0, requests(left).length - 1);
+        Object.assign(compareSearch, {manual:true, open:false, loading:false});
+        picker.open = false;
+        if (state.tab === 'compare') render();
+      }, records);
+      item.className = 'compare-record' + (state.left?.id === trace.id ? ' active' : '');
+      item.disabled = same && requests(state.trace).length < 2;
+      item.setAttribute('aria-pressed', String(state.left?.id === trace.id));
+      item.append(el('strong', trace.summary || '无文本消息'), el('small',
+        [trace.started_at, conversationGroup(trace).label, trace.sender_name || trace.sender_id,
+          same ? '当前记录' : '', trace.request_count + ' 次请求'].filter(Boolean).join(' · ')));
     }
-    if(!candidates.length)records.append(el('div','没有匹配的记录。可清空搜索或切换到全部会话。','empty'));
+    if (!candidates.length) records.append(el('div', '没有匹配的请求。可清空搜索或切换到全部会话。', 'empty'));
   };
   showMatches();
-  content.append(el('p',state.left?`已选比较对象：${state.left.started_at||''} · ${conversationGroup(state.left).label} · ${state.left.summary||'无文本消息'}`:'请选择上方的一条记录。','compare-selected'));
-  const row=el('div',null,'toolbar');content.append(row);
-  select('对象请求',requests(state.left).map((r,i)=>[String(i),`第 ${i+1} 次 · ${r.model||r.provider||'默认模型'}`]),String(state.leftAttempt),v=>{state.leftAttempt=Number(v);++compareSelectionVersion;output.replaceChildren();},row);
-  select('范围',[['base','提示词与工具'],['all','全部内容']],state.scope,v=>{state.scope=v;++compareSelectionVersion;output.replaceChildren();},row);
-  const output=el('div');content.append(output);
-  const compareButton=button('显示差异',async()=>{
-    const left=requests(state.left)[state.leftAttempt],right=current();
-    if(!left||!right)throw new Error('两边都需要选择已采集的模型请求。');
-    const version=++compareSelectionVersion;
-    const result=await api('compare',{left:{trace_id:state.left.id,attempt_id:left.attempt_id},right:{trace_id:state.trace.id,attempt_id:right.attempt_id},scope:state.scope});
-    if(version!==compareSelectionVersion||state.tab!=='compare')return;
+
+  const actions = el('div', null, 'toolbar compare-actions');
+  const output = el('div');
+  content.append(actions, output);
+  select('范围', [['base','提示词与工具'], ['all','全部内容']], state.scope, value => {
+    state.scope = value;
+    if (!compareSearch.loading) ++compareSelectionVersion;
     output.replaceChildren();
-    if(!result.lines.length)hint('所选范围没有变化。',output);
-    const pre=el('pre');output.append(pre);
-    for(const line of result.lines)pre.append(el('span',line,'diff-line'+(line.startsWith('+')?' add':line.startsWith('-')?' remove':'')));
-    if(result.truncated)hint('差异超过 5000 行，仅显示前 5000 行。',output);
-  },row);
-  const canCompare=!!current()&&!!requests(state.left)[state.leftAttempt];
-  compareButton.disabled=!canCompare;
-  compareButton.title=canCompare?'':'两边都需要选择已采集的模型请求。';
-  if(!canCompare)row.append(el('small','两边都需要选择已采集的模型请求。','muted'));
+  }, actions);
+  const left = baseline[state.leftAttempt];
+  const right = current();
+  const identical = state.left?.id === state.trace.id && left?.attempt_id === right.attempt_id;
+  const compareButton = button('显示差异', async () => {
+    const version = ++compareSelectionVersion;
+    const result = await api('compare', {
+      left:{trace_id:state.left.id, attempt_id:left.attempt_id},
+      right:{trace_id:state.trace.id, attempt_id:right.attempt_id}, scope:state.scope,
+    });
+    if (version !== compareSelectionVersion || !output.isConnected) return;
+    output.replaceChildren();
+    if (!result.lines.length) {
+      hint('所选范围没有变化。', output);
+      return;
+    }
+    const pre = el('pre');
+    output.append(pre);
+    for (const line of result.lines) pre.append(el('span', line,
+      'diff-line' + (line.startsWith('+') ? ' add' : line.startsWith('-') ? ' remove' : '')));
+    if (result.truncated) hint('差异过长，仅显示前 5000 行。', output);
+  }, actions);
+  compareButton.disabled = !left || identical;
+  compareButton.className = 'primary';
+  if (identical) actions.append(el('small', '两边选中了同一次请求，请更换其中一项。', 'muted'));
+  if (requests(state.trace).length > 1) {
+    button('选择相邻请求', () => {
+      ++compareSelectionVersion;
+      compareSearch.loading = false;
+      compareSearch.open = false;
+      compareSearch.manual = false;
+      state.left = null;
+      return openView('compare', Math.max(1, state.attempt));
+    }, actions);
+  }
+  const note = el('p', '− 基准中删除的内容　+ 当前新增的内容。提示词与工具包括系统指令、工具定义和额外内容。查看 user 消息的变化，请选“全部内容”。', 'muted compare-note');
+  content.insertBefore(note, output);
 }
+
 
 function usage() {
   const list=requests(state.trace);
