@@ -8,22 +8,30 @@
 </head>
 <body>
   <header>
-    <div><h1>消息调试台</h1></div>
-    <div class="actions"><label><input id="auto" type="checkbox" checked /> 自动更新列表</label><button id="refresh">刷新</button></div>
+    <h1><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true">
+      <rect width="28" height="28" rx="7" fill="currentColor"/>
+      <path d="M5 15h5l3-8 3 14 3-8h4" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>消息调试台</h1>
+    <span id="capture-state" hidden></span>
+    <div class="actions">
+      <label><input id="auto" type="checkbox" checked /> 自动更新列表</label>
+      <button id="refresh" type="button" title="更新列表和当前记录">刷新</button>
+    </div>
   </header>
   <div id="notice" role="status" aria-live="polite"></div>
   <div class="workspace">
     <aside id="record-sidebar">
-      <h2>对话记录</h2>
-      <input id="search" type="search" placeholder="搜索群、私聊对象或内容" aria-label="搜索对话" />
-      <p class="muted">按群 / 私聊分组 · 最近 200 条</p>
+      <div class="record-search">
+        <h2>对话记录 <small id="record-count" class="muted"></small></h2>
+        <input id="search" type="search" placeholder="搜索群聊、发送者或消息" aria-label="搜索对话" />
+      </div>
       <div id="traces"></div>
     </aside>
     <button type="button" id="toggle-records" aria-controls="record-sidebar" aria-expanded="true">收起列表</button>
     <main>
       <div id="selection"></div>
       <nav id="tabs" aria-label="调试栏目"></nav>
-      <section id="content" aria-live="polite"></section>
+      <section id="content" aria-label="调试详情"></section>
     </main>
   </div>
   <script src="/api/plugin/page/bridge-sdk.js"></script>

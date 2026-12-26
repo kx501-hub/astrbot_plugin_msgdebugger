@@ -4,7 +4,7 @@ const history=[{role:'system',content:'你是群里的知识助手。回答简�
 for(let i=1;i<=24;i++)history.push({role:'user',content:`历史问题 ${i}：这是以前聊过的内容。`},{role:'assistant',content:`历史回答 ${i}：这是以前模型说过的话。`});
 history.push({role:'user',content:'今天新加坡天气怎么样？\n[附加上下文] 当前时间：2026-09-19。'});
 const tool={name:'weather',description:'查询城市天气',source:'weather_plugin',parameters:{type:'object',properties:{city:{type:'string'}}}};
-const first={attempt_id:'attempt-1',provider:'example-provider',messages:history,tools:[tool]};
+const first={attempt_id:'attempt-1',provider:'示例服务商',model:'示例模型',origin:{kind:'user'},messages:history,tools:[tool]};
 const second={...first,attempt_id:'attempt-2',messages:[...history,{role:'assistant',content:null,tool_calls:[{id:'call-1',type:'function',function:{name:'weather',arguments:'{"city":"Singapore"}'}}]},{role:'tool',tool_call_id:'call-1',content:'示例数据：多云，28°C。'}]};
 export const trace={id:'trace',started_at:'2026-09-19 12:00',platform_id:'qq-main',chat_type:'group',group_id:'123',group_name:'开发交流群',sender_id:'user-1',sender_name:'小明',umo:'qq-main:GroupMessage:123_user-1',summary:'今天新加坡天气怎么样？',stages:[
   stage('inbound',{text:'今天新加坡天气怎么样？'}),
@@ -20,9 +20,14 @@ export const traces=[trace,
   {...trace,id:'trace-4',platform_id:'qq-secondary',umo:'qq-secondary:GroupMessage:123_user-1',summary:'另一平台实例的同号群'},
   {...trace,id:'legacy',chat_type:undefined,platform_id:undefined,group_id:undefined,umo:'legacy:GroupMessage:unknown',summary:'缺少归属信息的旧记录'}
 ];
+const pins=new Set();
 export function fixtureReply(path,body) {
   const name=path.split('/').at(-1);
-  if(name==='traces')return {traces:traces.map(t=>({...t,stages:undefined,stage_count:t.stages.length}))};
+  if(name==='pins') {
+    if(body) body.pinned ? pins.add(body.key) : pins.delete(body.key);
+    return {groups:[...pins]};
+  }
+  if(name==='traces')return {traces:traces.map(t=>({...t,stages:undefined,stage_count:t.stages.length,request_count:t.stages.filter(s=>s.key==='model_request').length,plugin_changed:true,input_changed:true}))};
   if(name==='detail')return {trace:traces.find(t=>t.id===body?.id)||trace};
   if(name==='runtime')return {echo:'关',trace_enabled:true,coverage:{handlers:true,runner:true}};
   if(name==='inventory')return {tools:[tool],skills:[],errors:[]};

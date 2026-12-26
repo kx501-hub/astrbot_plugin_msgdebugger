@@ -4,9 +4,12 @@ import {conversationGroup, buildJourney, overviewView, inputView} from './conver
 
 const bridge = window.AstrBotPluginPage;
 const tabs = [['overview','过程总览'],['input','模型输入'],['plugins','插件改动'],['tools','工具'],['skills','技能'],['compare','请求对比'],['usage','Token 与耗时'],['settings','复读与采集']];
-const labels = {inbound:'收到消息',request_snapshot:'准备模型请求',model_request:'请求模型',model_response:'模型返回',model_error:'模型请求异常',model_interrupted:'模型请求中断',plugin_change:'插件执行',tool_start:'调用工具',tool_end:'工具返回',llm_response:'代理输出',decorating:'发送前处理',sent:'发送通知',echo_start:'复读开始',echo_sent:'主动复读返回',echo_error:'复读失败',extension:'插件补充报告'};
+const narrow = window.matchMedia('(max-width:650px)');
+const recordsToggle = document.querySelector('#toggle-records');
+const refreshButton = document.querySelector('#refresh');
 const state = {traces:[], trace:null, tab:'overview', attempt:0, runtime:{}, inventory:null, left:null, leftAttempt:0, scope:'base', changesOnly:true, groupOpen:new Map(), groupPages:new Map(), pinnedGroups:new Set(), inputView:'chat', inputFilter:'all', inputQuery:'', decodeUnicode:true, collapseBase64:true, guideOpen:false, toolCatalogScope:'request', toolQuery:'', toolPage:0, toolStatusFilter:'all', skillCatalogScope:'request', skillQuery:'', skillPage:0, skillStatusFilter:'all'};
-let busy = false;
+let refreshing = null;
+let loadingDetail = false;
 let selectionVersion = 0;
 let compareSelectionVersion = 0;
 const readingViews = new Map();
@@ -35,107 +38,157 @@ async function api(path, body) {
   } finally { clearTimeout(timer); }
 }
 
-async function choose(id) {
+async function choose(id, fromList = false) {
   const version = ++selectionVersion;
   ++compareSelectionVersion;
-  const result = await api('detail', {id});
-  if (version !== selectionVersion) return;
-  if(state.trace?.id !== id) {
-    compareSearch.query='';compareSearch.draft='';compareSearch.group='same';compareSearch.page=0;
-    state.tab='overview';state.attempt=0;state.inputFilter='all';state.inputQuery='';state.toolCatalogScope='request';state.toolQuery='';state.toolPage=0;state.skillCatalogScope='request';state.skillQuery='';state.skillPage=0;
-    state.left=null;
+  loadingDetail = true;
+  try {
+    const result = await api('detail', {id});
+    if (version !== selectionVersion) return;
+    if (state.trace?.id !== id) {
+      Object.assign(compareSearch, {query:'', group:'same', page:0, open:false});
+      Object.assign(state, {
+        tab:'overview', attempt:0, inputFilter:'all', inputQuery:'', left:null,
+        toolCatalogScope:'request', toolPage:0, toolQuery:'', toolStatusFilter:'all',
+        skillCatalogScope:'request', skillPage:0, skillQuery:'', skillStatusFilter:'all',
+      });
+    }
+    state.trace = result.trace;
+    state.attempt = Math.min(state.attempt, Math.max(0, requests(state.trace).length - 1));
+    if (state.left?.id === id) state.left = result.trace;
+    if (fromList && narrow.matches) setListCollapsed(true);
+    renderList();
+    render();
+    if (fromList && narrow.matches) window.scrollTo({top:0, behavior:'instant'});
+  } finally {
+    if (version === selectionVersion) loadingDetail = false;
   }
-  state.trace = result.trace;
-  state.attempt=Math.min(state.attempt,Math.max(0,requests(state.trace).length-1));
-  if(state.left?.id===id)state.left=result.trace;
-  renderList(); render();
 }
 
 async function refresh(updateSelected = false) {
-  if (busy) return;
-  busy = true;
+  // A manual refresh can reuse an in-flight list update and still fetch the detail.
+  const version = selectionVersion;
   try {
-    const [listing, runtime, pins] = await Promise.all([api('traces'),api('runtime'),api('pins')]);
-    state.traces = listing.traces || [];
-    state.pinnedGroups = new Set(pins.groups || []);
-    state.runtime = runtime;
-    renderList();
-    if (!state.trace && state.traces.length) await choose(state.traces[0].id);
-    else if (updateSelected && state.trace) await choose(state.trace.id);
-    // Automatic polling keeps expanded details and reading position stable.
-    else if (state.tab === 'settings') render();
-    document.querySelector('#notice').textContent = runtime.storage_error || '';
-  } catch (error) { document.querySelector('#notice').textContent = error.message; }
-  finally { busy = false; }
+    if (!refreshing) {
+      refreshing = Promise.all([api('traces'), api('runtime'), api('pins')])
+        .then(async ([listing, runtime, pins]) => {
+          const traces = listing.traces || [];
+          const groups = pins.groups || [];
+          const listChanged = JSON.stringify(traces) !== JSON.stringify(state.traces)
+            || JSON.stringify(groups) !== JSON.stringify([...state.pinnedGroups]);
+          const runtimeChanged = JSON.stringify(runtime) !== JSON.stringify(state.runtime);
+          state.traces = traces;
+          state.pinnedGroups = new Set(groups);
+          state.runtime = runtime;
+          const capture = document.querySelector('#capture-state');
+          capture.hidden = typeof runtime.trace_enabled !== 'boolean';
+          capture.className = runtime.trace_enabled ? 'good' : 'muted';
+          capture.textContent = runtime.trace_enabled ? '采集中' : '采集已关闭';
+          if (listChanged || !document.querySelector('#traces').childElementCount) renderList();
+          if (!state.trace && traces.length && !loadingDetail) {
+            const first = traces.find(t => state.pinnedGroups.has(conversationGroup(t).key)) || traces[0];
+            await choose(first.id);
+          } else if (runtimeChanged && (state.tab === 'settings' || !state.trace)) {
+            render();
+          }
+          document.querySelector('#notice').textContent = runtime.storage_error || '';
+        }).finally(() => { refreshing = null; });
+    }
+    await refreshing;
+    if (updateSelected && state.trace && !loadingDetail && version === selectionVersion) {
+      await choose(state.trace.id);
+    }
+  } catch (error) {
+    document.querySelector('#notice').textContent = error.message;
+  }
 }
 
 function renderList() {
   const node = document.querySelector('#traces');
   const sidebar = node.closest('aside');
   const scrollTop = sidebar.scrollTop;
-  node.replaceChildren();
-  const query = document.querySelector('#search').value.toLowerCase();
-  const groups=new Map();
-  for(const trace of state.traces) {
-    const group=conversationGroup(trace);
-    if(!`${trace.summary} ${trace.sender_id} ${trace.sender_name} ${trace.umo} ${group.label} ${group.platform}`.toLowerCase().includes(query))continue;
-    if(!groups.has(group.key))groups.set(group.key,{...group,traces:[]});
+  const query = document.querySelector('#search').value.trim().toLowerCase();
+  const groups = new Map();
+  let matches = 0;
+  for (const trace of state.traces) {
+    const group = conversationGroup(trace);
+    if (![trace.summary, trace.sender_id, trace.sender_name, trace.umo, group.label, group.platform]
+      .join(' ').toLowerCase().includes(query)) continue;
+    matches++;
+    if (!groups.has(group.key)) groups.set(group.key, {...group, traces:[]});
     groups.get(group.key).traces.push(trace);
   }
-  const sortedGroups = [...groups.values()].sort((a,b) => Number(state.pinnedGroups.has(b.key))-Number(state.pinnedGroups.has(a.key)));
-  const defaultOpenGroupKey = sortedGroups.find(group => state.pinnedGroups.has(group.key))?.key
-    || (state.trace ? conversationGroup(state.trace).key : sortedGroups[0]?.key);
-  for(const group of sortedGroups) {
-    const details=el('details',null,'conversation-group');
-    details.open=!!query || (state.groupOpen.get(group.key) ?? group.key===defaultOpenGroupKey);
-    details.ontoggle=()=>{state.groupOpen.set(group.key,details.open);};
-    const title=el('summary');title.append(el('strong',group.label),el('small',`${group.platform} · ${group.traces.length} 条记录`));
+  document.querySelector('#record-count').textContent = query
+    ? `匹配 ${matches} 条` : `最近 ${matches} 条`;
+  const sorted = [...groups.values()].sort((a,b) =>
+    Number(state.pinnedGroups.has(b.key)) - Number(state.pinnedGroups.has(a.key)));
+  const active = state.trace && conversationGroup(state.trace).key;
+  const fragment = document.createDocumentFragment();
+  for (const group of sorted) {
+    const wrapper = el('div', null, 'record-group');
+    const details = el('details', null, 'conversation-group');
+    details.open = !!query || (state.groupOpen.get(group.key) ?? group.key === (active || sorted[0]?.key));
+    const title = el('summary');
+    const label = el('strong', group.label);
+    label.title = group.label;
+    title.append(label, el('small', `${group.platform} · ${group.traces.length} 条`));
     details.append(title);
-    if(group.key.includes('group')) {
-      const pinned=state.pinnedGroups.has(group.key);
-      const pin=button(pinned?'取消':'置顶',async()=>{
-        const result=await api('pins',{key:group.key,pinned:!pinned});
-        state.pinnedGroups=new Set(result.groups||[]);renderList();
-      },details);
-      pin.className='pin-group';
-      pin.setAttribute('aria-pressed',String(pinned));
+    wrapper.append(details);
+    fragment.append(wrapper);
+    details.ontoggle = () => {
+      if (!details.isConnected || query) return;
+      state.groupOpen.set(group.key, details.open);
+    };
+    if (group.traces[0].chat_type === 'group' && group.traces[0].group_id) {
+      const pinned = state.pinnedGroups.has(group.key);
+      const pin = button(pinned ? '取消' : '置顶', async () => {
+        const result = await api('pins', {key:group.key, pinned:!pinned});
+        state.pinnedGroups = new Set(result.groups || []);
+        renderList();
+      }, wrapper);
+      pin.className = 'pin-group';
+      pin.setAttribute('aria-pressed', String(pinned));
+      pin.setAttribute('aria-label', (pinned ? '取消置顶' : '置顶') + group.label);
     }
-    node.append(details);
-    const page=Math.min(state.groupPages.get(group.key)||0,Math.ceil(group.traces.length/10)-1);
-    if(group.traces.length>10) {
-      const row=el('div',null,'toolbar record-pagination');details.append(row);
-      button('较新',()=>{state.groupPages.set(group.key,page-1);renderList();},row).disabled=page===0;
-      row.append(el('small',`${page+1}/${Math.ceil(group.traces.length/10)}`));
-      button('较早',()=>{state.groupPages.set(group.key,page+1);renderList();},row).disabled=(page+1)*10>=group.traces.length;
+    const pages = Math.ceil(group.traces.length / 10);
+    const page = Math.min(state.groupPages.get(group.key) || 0, pages - 1);
+    if (pages > 1) {
+      const row = el('div', null, 'toolbar record-pagination');
+      details.append(row);
+      button('较新', () => { state.groupPages.set(group.key, page - 1); renderList(); }, row).disabled = page === 0;
+      row.append(el('small', `${page + 1} / ${pages}`));
+      button('较早', () => { state.groupPages.set(group.key, page + 1); renderList(); }, row).disabled = page + 1 >= pages;
     }
-    for(const trace of group.traces.slice(page*10,page*10+10)) {
-      const item=button('',()=>choose(trace.id),details);
-      item.className='trace'+(state.trace?.id===trace.id?' active':'');
+    for (const trace of group.traces.slice(page * 10, page * 10 + 10)) {
+      const item = button('', () => choose(trace.id, true), details);
+      const selected = state.trace?.id === trace.id;
+      item.className = selected ? 'trace active' : 'trace';
+      if (selected) item.setAttribute('aria-current', 'true');
       const title = el('strong', trace.summary || '无文本消息');
-      const timestamp = trace.started_at + ' · ' + (trace.sender_name || trace.sender_id);
+      const sender = trace.sender_name || trace.sender_id || '';
+      const time = trace.started_at || '';
       const meta = el('span', null, 'trace-meta');
-      meta.append(el('small', timestamp));
-      item.title = title.textContent + '\n' + timestamp;
+      meta.append(el('small', [time.slice(5,16) || time, sender].filter(Boolean).join(' · ')));
+      item.title = [title.textContent, time, sender].join('\n');
       if (trace.request_count || trace.has_response || trace.has_preparation) {
-        const label = trace.request_count ? '模型请求' : trace.has_response ? '模型输出' : '请求准备';
-        const status = el('span', label, 'badge');
-        status.title = trace.request_count ? '观测到 ' + trace.request_count + ' 次模型请求'
-          : trace.has_response ? '观测到模型输出' : '仅观测到请求准备';
+        const status = el('span', trace.request_count ? `请求 ${trace.request_count}` :
+          trace.has_response ? '模型输出' : '请求准备', 'badge');
+        status.title = trace.request_count ? `已记录 ${trace.request_count} 次模型请求` :
+          trace.has_response ? '已记录模型输出' : '仅记录了请求准备阶段';
         status.setAttribute('aria-label', status.title);
         meta.append(status);
       }
       if (trace.plugin_changed) {
-        const status = el('span', trace.input_changed ? '输入改动' : '插件改动', 'badge trace-tag-change');
-        status.title = trace.input_changed ? '插件执行期间输入有改动' : '插件执行期间有改动';
-        status.setAttribute('aria-label', status.title);
-        meta.append(status);
+        meta.append(el('span', trace.input_changed ? '输入改动' : '插件改动', 'badge trace-tag-change'));
       }
       item.append(title, meta);
     }
   }
-  if(!groups.size)node.append(el('p','没有符合条件的记录。发送消息后刷新。','muted'));
+  if (!groups.size) fragment.append(el('p', query ? '没有匹配的记录，请换个关键词。' : '还没有调试记录。', 'muted'));
+  node.replaceChildren(fragment);
   sidebar.scrollTop = scrollTop;
 }
+
 
 async function openView(key,attempt,target) {
   pendingTarget=target||null;
@@ -199,37 +252,55 @@ function render() {
     item.className = state.tab === key ? 'active' : '';
     item.setAttribute('aria-current',state.tab === key ? 'page' : 'false');
   }
-  const selection = document.querySelector('#selection'); selection.replaceChildren();
+  const selection = document.querySelector('#selection');
+  const previousRail = selection.querySelector('.journey');
+  const railLeft = previousRail?.scrollLeft || 0;
+  selection.replaceChildren();
   if (state.trace) {
-    const heading=el('div',null,'selection-heading');selection.append(heading);
+    const heading = el('div', null, 'selection-heading');
     const context = el('div', null, 'selection-context');
+    const group = conversationGroup(state.trace);
+    const meta = [group.label, state.trace.sender_name || state.trace.sender_id, state.trace.started_at];
+    context.append(el('h2', state.trace.summary || '无文本消息'), el('small', meta.filter(Boolean).join(' · '), 'muted'));
     heading.append(context);
-    context.append(el('h2',state.trace.summary || '无文本消息'),el('small',`${conversationGroup(state.trace).label} · ${state.trace.started_at}`,'muted'));
-    const actions = el('div',null,'toolbar selection-actions'); heading.append(actions);
-    button('更新这条记录',() => choose(state.trace.id),actions);
-    button('导出 / 脱敏预览',exportPreview,actions);
-    const journey=el('div',null,'journey');journey.setAttribute('aria-label','本记录执行流程');selection.append(journey);
-    journey.append(el('small','本记录流程','muted'));
-    for(const [index,block] of buildJourney(state.trace).entries()) {
-      if(index)journey.append(el('span','→','muted'));
-      const target=`flow-${state.trace.stages.indexOf(block.stages[0])}`;
-      const item=button(block.title,()=>openView(block.kind==='request'?'input':'overview',block.attempt,block.kind==='request'?null:target),journey);
-      if(block.kind==='request'&&block.attempt===state.attempt)item.className='active';
+    const actions = el('div', null, 'toolbar selection-actions');
+    heading.append(actions);
+    button('导出预览', exportPreview, actions);
+    selection.append(heading);
+    if (state.tab !== 'overview' && state.tab !== 'settings') {
+      const journey = el('div', null, 'journey');
+      journey.setAttribute('aria-label', '本记录执行流程');
+      journey.append(el('small', '流程', 'muted'));
+      for (const [index, block] of buildJourney(state.trace).entries()) {
+        if (index) journey.append(el('span', '→', 'muted'));
+        const request = Number.isInteger(block.attempt);
+        const target = 'flow-' + state.trace.stages.indexOf(block.stages[0]);
+        const item = button(block.title, () => request
+          ? openView('input', block.attempt)
+          : openView('overview', undefined, target), journey);
+        if (request && block.attempt === state.attempt) {
+          item.className = 'active';
+          item.setAttribute('aria-current', 'step');
+        }
+      }
+      selection.append(journey);
+      journey.scrollLeft = railLeft;
+      const active = journey.querySelector('.active');
+      if (active && (active.offsetLeft < journey.scrollLeft ||
+          active.offsetLeft + active.offsetWidth > journey.scrollLeft + journey.clientWidth)) {
+        journey.scrollLeft = active.offsetLeft - (journey.clientWidth - active.offsetWidth) / 2;
+      }
     }
-    if(current())selection.append(el('small',`请求 ${state.attempt+1} / ${requests(state.trace).length} · 模型输入、工具目录、技能目录和请求对比共用。`,'muted'));
-    if (state.trace.truncated) hint('本记录触及采集上限，部分内容未保存。差异和用量可能不完整。',selection);
-  } else selection.append(el('h2','等待第一条调试记录'));
-  if (!state.trace && !['tools','skills','settings'].includes(state.tab)) {
-    content.append(el('div','发送一条消息，然后选择记录。工具、技能和复读设置可直接查看。','empty')); return;
+    if (state.trace.truncated) hint('这条记录达到采集上限，部分内容、差异和用量可能缺失。', selection);
   }
-  if (state.tab === 'overview') overview();
-  if (state.tab === 'input') input();
-  if (state.tab === 'plugins') plugins();
-  if (state.tab === 'tools') tools();
-  if (state.tab === 'skills') skills();
-  if (state.tab === 'compare') compare();
-  if (state.tab === 'usage') usage();
-  if (state.tab === 'settings') settings();
+  if (!state.trace && !['tools','skills','settings'].includes(state.tab)) {
+    content.append(el('div', state.runtime.trace_enabled === false
+      ? '采集已关闭。请在插件配置中开启采集并重载插件。'
+      : '还没有记录。给机器人发一条消息后点击“刷新”，也可以先查看工具、技能或复读设置。', 'empty'));
+    return;
+  }
+  const views = {overview, input, plugins, tools, skills, compare, usage, settings};
+  views[state.tab]();
   const counts=new Map();
   for(const node of content.querySelectorAll('details,pre,.message-directory-list')) {
     const base=JSON.stringify([node.closest('[data-read-key]')?.dataset.readKey||'',node.tagName,node.dataset.readKey||node.querySelector(':scope > summary')?.textContent||node.className]);
@@ -249,7 +320,8 @@ function render() {
     }
     content.scrollTop=saved?.top||0;
     window.scrollTo({top:saved?saved.page:Math.min(window.scrollY,content.getBoundingClientRect().top+window.scrollY),behavior:'instant'});
-    const target=targetId?document.getElementById(targetId):null;
+    const target = targetId ? document.getElementById(targetId) ||
+      content.querySelector('[data-return-id="' + CSS.escape(targetId) + '"]') : null;
     if(target) {
       if(target.tagName==='DETAILS')target.open=true;
       target.tabIndex=-1;target.focus({preventScroll:true});
@@ -309,14 +381,16 @@ function tools() {
     const data=dataOf(stage);
     const key=`${data.agent_scope||'main'}\u0000${data.tool?.name||'未知工具'}`;
     if(stage.key==='tool_start') {
-      const execution={name:data.tool?.name||'未知工具',scope:data.agent_scope||'main',start:data,end:null};
+      const execution={name:data.tool?.name||'未知工具',scope:data.agent_scope||'main',start:data,end:null,events:[stage]};
       executions.push(execution);
       if(!pending.has(key))pending.set(key,[]);
       pending.get(key).push(execution);
     } else {
       const waiting=pending.get(key)?.find(item=>!item.end);
-      if(waiting)waiting.end=data;
-      else executions.push({name:data.tool?.name||'未知工具',scope:data.agent_scope||'main',start:null,end:data});
+      if (waiting) {
+        waiting.end = data;
+        waiting.events.push(stage);
+      } else executions.push({name:data.tool?.name||'未知工具',scope:data.agent_scope||'main',start:null,end:data,events:[stage]});
     }
   }
   content.append(el('h2',`工具执行记录 · 整条记录 · ${executions.length} 次`));
@@ -326,6 +400,8 @@ function tools() {
     const box=card(`${execution.scope==='nested'?'子代理':'主代理'} · ${execution.name}`,content);
     box.className+=' tool-execution';
     box.dataset.readKey=`tool-execution-${index}`;
+    box.id = 'tool-event-' + state.trace.stages.indexOf(execution.events[0]);
+    if (execution.events[1]) box.dataset.returnId = 'tool-event-' + state.trace.stages.indexOf(execution.events[1]);
     const status=execution.end?.error?'执行失败':execution.start&&execution.end?'已采集到返回':execution.start?'未采集到返回':'缺少开始记录';
     box.append(el('span',status,'badge'));
     const args=execution.start?.arguments??execution.end?.arguments;
@@ -578,20 +654,34 @@ function exportPreview() {
 }
 
 scrollTopButton(document.querySelector('aside'), '对话记录回到顶部');
-scrollTopButton(content, '页面回到顶部', window.matchMedia('(max-width:650px)'));
+scrollTopButton(content, '页面回到顶部', narrow);
 
-const recordsToggle = document.querySelector('#toggle-records');
-recordsToggle.onclick = () => {
-  const collapsed = document.body.classList.toggle('records-collapsed');
+function setListCollapsed(collapsed) {
+  document.body.classList.toggle('records-collapsed', collapsed);
   recordsToggle.setAttribute('aria-expanded', String(!collapsed));
   recordsToggle.textContent = collapsed ? '展开列表' : '收起列表';
-};
+}
 
-document.querySelector('#refresh').onclick=()=>refresh(true);
-document.querySelector('#search').oninput=()=>{state.groupPages.clear();document.querySelector('aside').scrollTop=0;renderList();};
+setListCollapsed(narrow.matches);
+narrow.addEventListener('change', () => setListCollapsed(narrow.matches));
+recordsToggle.onclick = () => setListCollapsed(!document.body.classList.contains('records-collapsed'));
+refreshButton.onclick = async () => {
+  refreshButton.disabled = true;
+  refreshButton.textContent = '刷新中';
+  try { await refresh(true); }
+  finally { refreshButton.disabled = false; refreshButton.textContent = '刷新'; }
+};
+document.querySelector('#search').oninput = () => {
+  state.groupPages.clear();
+  document.querySelector('aside').scrollTop = 0;
+  renderList();
+};
 render();
 try {
-  if(bridge?.ready) await Promise.race([bridge.ready(),new Promise((_,reject)=>setTimeout(()=>reject(new Error('页面桥接初始化超时，请从插件 Pages 重新打开。')),12000))]);
+  if (bridge?.ready) await Promise.race([bridge.ready(), new Promise((_, reject) =>
+    setTimeout(() => reject(new Error('页面连接超时，请从插件 Pages 重新打开。')), 12000))]);
   await refresh();
-} catch(error) {document.querySelector('#notice').textContent=error.message;}
-setInterval(()=>{if(!document.hidden&&document.querySelector('#auto').checked)refresh();},4000);
+} catch (error) { document.querySelector('#notice').textContent = error.message; }
+setInterval(() => {
+  if (!document.hidden && document.querySelector('#auto').checked && !refreshing) refresh();
+}, 4000);

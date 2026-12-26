@@ -90,60 +90,106 @@ export function buildJourney(trace) {
   return blocks;
 }
 
-export function overviewView(trace,parent,open) {
-  const stages=trace.stages || [];
-  const blocks=buildJourney(trace);
-  const requests=blocks.filter(b=>b.kind==='request');
-  const inbound=stages.find(s=>s.key==='inbound');
-  const replies=stages.filter(s=>s.key==='llm_response'||s.key==='model_response');
-  const final=dataOf(replies.at(-1)).response;
-  const start=card('这条消息的处理过程',parent);
-  start.append(el('p',`收到「${String(dataOf(inbound).text || trace.summary || '无文本消息').slice(0,180)}」后，已观测到 ${requests.length} 次模型请求、${stages.filter(s=>s.key==='tool_start').length} 次工具执行。`));
-  const changed=[...new Set(stages.filter(s=>s.key==='plugin_change'&&dataOf(s).changed).map(s=>dataOf(s).source))];
-  if(changed.length) start.append(el('p',`这些插件执行期间有改动：${changed.join('、')}。`));
-  const reply=final?._completion_text || (final?.result_chain?.chain || []).filter(p=>p.type==='Plain'||p.type==='plain'||p.text).map(p=>p.text||'').join('');
-  if(reply) raw('最后观测到的模型回复',reply,start);
-  for(const block of blocks) {
-    const detail=el('details',null,'flow-block');
-    detail.id=`flow-${stages.indexOf(block.stages[0])}`;
-    detail.dataset.readKey=detail.id;
-    const summary=el('summary');
-    const parts=[];
-    const changes=block.stages.filter(s=>s.key==='plugin_change'&&dataOf(s).changed);
-    if(block.kind==='request') {
-      const response=block.stages.find(s=>['model_response','model_error','model_interrupted'].includes(s.key));
-      const d=dataOf(response);
-      if(block.request.attempt_id) parts.push(originLabel(block.request));
-      parts.push(`携带 ${block.request.messages?.length ?? '?'} 条消息`);
-      if(response?.key==='model_interrupted') parts.push('请求中断');
-      else if(d.error||d.response?.role==='err') parts.push('请求异常');
-      else if(d.response?.tools_call_name?.length) parts.push(`模型要求调用 ${d.response.tools_call_name.join('、')}`);
-      else parts.push(response?'模型返回内容':'尚无响应记录');
+export function overviewView(trace, parent, open) {
+  const stages = trace.stages || [];
+  const blocks = buildJourney(trace);
+  const requests = blocks.filter(block => Number.isInteger(block.attempt));
+  const tools = stages.filter(stage => stage.key === 'tool_start');
+  const plugins = new Set(stages.filter(stage => stage.key === 'plugin_change' && dataOf(stage).changed)
+    .map(stage => dataOf(stage).source).filter(Boolean));
+  const summary = el('div', null, 'overview-summary');
+  summary.append(el('strong', '处理流程'), el('span', [
+    `${requests.length} 次模型请求`, `${tools.length} 次工具调用`, `${plugins.size} 个插件有改动`,
+  ].join(' · ')));
+  parent.append(summary);
+
+  const response = stages.findLast(stage => stage.key === 'llm_response')
+    || stages.findLast(stage => stage.key === 'model_response');
+  const result = dataOf(response).response;
+  const chain = result?.result_chain?.chain;
+  const reply = result?._completion_text || (Array.isArray(chain) ? chain.map(part => part?.text || '').join('') : '');
+  if (reply) {
+    const preview = el('div', null, 'reply-preview');
+    preview.append(el('strong', response.key === 'llm_response' ? '代理回复' : '最近一次模型回复'));
+    if (reply.length > 180 || reply.split('\n').length > 3) {
+      preview.append(el('p', reply.split('\n').slice(0,3).join('\n').slice(0,180) + '…'));
+      raw('查看完整回复', reply, preview);
+    } else preview.append(el('p', reply));
+    parent.append(preview);
+  }
+
+  const timeline = el('div', null, 'timeline');
+  parent.append(timeline);
+  const labels = {
+    inbound:'收到原始消息', request_snapshot:'准备请求快照', model_request:'将输入交给模型',
+    model_response:'收到模型响应', model_error:'模型请求异常', model_interrupted:'请求中断，未取得完整响应',
+    tool_start:'开始执行工具', tool_end:'收到工具结果', llm_response:'代理输出', decorating:'处理即将发送的消息',
+    sent:'AstrBot 发出发送通知', echo_start:'开始复读', echo_sent:'复读发送返回', echo_error:'复读异常',
+    extension:'插件补充报告',
+  };
+  for (const block of blocks) {
+    const events = block.stages.filter(stage => stage.key !== 'plugin_change' || dataOf(stage).changed || dataOf(stage).error);
+    if (!events.length) continue;
+    const changes = events.filter(stage => stage.key === 'plugin_change');
+    const row = el('div', null, 'flow-row flow-' + block.kind);
+    const first = block.stages[0];
+    const time = el('time', events[0].at?.split(' ').at(-1) || '—');
+    time.title = events[0].at || '';
+    const detail = el('details', null, 'flow-block');
+    detail.id = 'flow-' + stages.indexOf(first);
+    detail.dataset.readKey = detail.id;
+    row.append(time, el('span', null, 'flow-track'), detail);
+    timeline.append(row);
+    const heading = el('summary');
+    const info = [];
+    const failed = events.some(stage => dataOf(stage).error &&
+      !(stage.key === 'model_error' && dataOf(stage).error === 'GeneratorExit' &&
+        events.some(s => s.key === 'model_response' && dataOf(s).attempt_id === dataOf(stage).attempt_id)));
+    if (failed) row.classList.add('flow-error');
+    if (block.kind === 'request' && Number.isInteger(block.attempt)) {
+      const response = stages.find(stage => ['model_response','model_error','model_interrupted'].includes(stage.key)
+        && dataOf(stage).attempt_id === block.request.attempt_id);
+      const data = dataOf(response);
+      info.push(originLabel(block.request), `${block.request.messages?.length ?? '未知'} 条输入消息`);
+      if (response?.key === 'model_interrupted') info.push('请求中断');
+      else if (data.error || data.response?.role === 'err') info.push('请求异常');
+      else if (data.response?.tools_call_name?.length) info.push('要求调用 ' + data.response.tools_call_name.join('、'));
+      else info.push(response ? '模型已返回' : '尚无响应记录');
+      if (data.duration_ms != null) info.push(data.duration_ms + ' ms');
+      button('查看输入', () => open('input', block.attempt), row).className = 'flow-link';
+    } else if (block.kind === 'tool') {
+      const end = events.find(stage => stage.key === 'tool_end');
+      info.push(end ? (dataOf(end).error ? '执行失败' : '已收到结果') : '开始调用');
+      button('查看工具', () => open('tools', undefined, 'tool-event-' + stages.indexOf(first)), row).className = 'flow-link';
+    } else if (block.kind === 'echo') info.push(failed ? '复读异常' : '已记录复读操作');
+    if (changes.length) {
+      const names = [...new Set(changes.map(stage => dataOf(stage).source || '未知插件'))];
+      info.push(names.slice(0, 3).join('、') + (names.length > 3 ? ` 等 ${names.length} 个插件` : ''));
+      const host = row.querySelector('.flow-link') ? detail : row;
+      button('查看改动', () => open('plugins', undefined, 'plugin-' + stages.indexOf(changes[0])), host).className = 'flow-link';
     }
-    if(changes.length)parts.push(`${changes.length} 次插件改动`);
-    if(block.kind==='tool') {
-      const ended=block.stages.find(s=>s.key==='tool_end');
-      // Starts and returns can be separated by nested model requests. Keep
-      // event labels factual instead of inferring a live execution status.
-      parts.push(ended ? (dataOf(ended).error?'返回异常':'已采集到返回') : '开始调用');
-    }
-    summary.append(el('strong',block.title),el('span',parts.join(' · ') || `${block.stages.length} 条过程记录`,'muted'));
-    detail.append(summary);parent.append(detail);
-    if(block.kind==='request')button('查看这次请求的输入',()=>open('input',block.attempt),detail);
-    if(changes.length)button('查看插件改动',()=>open('plugins',undefined,`plugin-${stages.indexOf(changes[0])}`),detail);
-    for(const stage of block.stages) {
-      const d=dataOf(stage);
-      let title;
-      if(stage.key==='plugin_change') {
-        if(!d.changed&&!d.error)continue;
-        title=`插件 ${d.source || '未知'} · ${d.changed?'改动了 '+Object.keys(d.after||{}).filter(k=>JSON.stringify(d.before?.[k])!==JSON.stringify(d.after?.[k])).join('、'):'执行异常'}`;
-      } else title=({inbound:'收到原始消息',request_snapshot:'准备请求快照',model_request:'将输入交给模型',model_response:'收到模型响应',model_error:'模型请求异常',model_interrupted:'模型请求中断（未取得完整响应）',tool_start:'工具参数',tool_end:d.error?'执行失败详情':'工具返回内容',llm_response:'代理输出',decorating:'处理即将发送的消息',sent:'AstrBot 发出发送通知',echo_start:'复读开始',echo_sent:'主动复读返回',echo_error:'复读异常',extension:'插件补充报告'})[stage.key]||stage.key;
-      if(stage.key==='model_error' && d.error==='GeneratorExit' && stages.some(s=>s.key==='model_response' && dataOf(s).attempt_id===d.attempt_id)) title='响应返回后迭代器关闭';
-      if(d.tool?.name && !['tool_start','tool_end'].includes(stage.key)) title+=` · ${d.tool.name}`;
-      raw(`${stage.at || ''} ${title}`,Object.keys(d).length?d:stage.fields,detail);
+    heading.append(el('strong', block.title));
+    if (info.length) heading.append(el('span', info.join(' · '), 'muted'));
+    detail.prepend(heading);
+    for (const stage of events) {
+      const data = dataOf(stage);
+      let title = labels[stage.key] || stage.key;
+      if (stage.key === 'plugin_change') {
+        const fields = Object.keys(data.after || {}).filter(key =>
+          JSON.stringify(data.before?.[key]) !== JSON.stringify(data.after?.[key]));
+        title = (data.source || '未知插件') + (data.error ? ' · 执行异常' : ' · 改动了 ' + fields.join('、'));
+      }
+      if (stage.key === 'tool_end' && data.error) title = '工具执行失败';
+      if (stage.key === 'model_error' && data.error === 'GeneratorExit' &&
+          stages.some(s => s.key === 'model_response' && dataOf(s).attempt_id === data.attempt_id)) {
+        title = '响应返回后迭代器关闭';
+      }
+      raw([stage.at, title].filter(Boolean).join('  '), Object.keys(data).length ? data : stage.fields, detail);
     }
   }
+  if (!timeline.childElementCount) timeline.replaceWith(el('div', '这条记录暂时没有可展示的处理步骤。', 'empty'));
 }
+
 
 function showThinking(parent, text) {
   if (typeof text !== 'string' || !text.trim()) return false;
