@@ -4,11 +4,11 @@ import {conversationGroup, buildJourney, pluginChanges, overviewView, inputView}
 
 const bridge = window.AstrBotPluginPage;
 const tabs = [['overview','过程总览'],['input','模型输入'],['plugins','插件改动'],['tools','工具'],['skills','技能'],['compare','请求对比'],['usage','Token 与耗时'],['settings','复读与采集']];
-const narrow = window.matchMedia('(max-width:650px)');
+const narrow = window.matchMedia('(max-width:650px), (max-height:500px)');
 const recordsToggle = document.querySelector('#toggle-records');
 const refreshButton = document.querySelector('#refresh');
 const state = {
-  traces:[], trace:null, tab:'overview', attempt:0, runtime:{}, inventory:null,
+  traces:[], trace:null, tab:'overview', attempt:0, runtime:{}, inventory:null, expandedTitle:false,
   left:null, leftAttempt:0, scope:'base', changesOnly:true,
   groupOpen:new Map(), groupPages:new Map(), pinnedGroups:new Set(),
   inputView:'chat', inputFilter:'all', inputQuery:'', decodeUnicode:true, collapseBase64:true,
@@ -30,6 +30,24 @@ const compareSearch = {query:'', group:'same', page:0, open:false, manual:false,
 const content = document.querySelector('#content');
 const requests = trace => (trace?.stages || []).filter(s => s.key === 'model_request' && dataOf(s).attempt_id).map(dataOf);
 const current = () => requests(state.trace)[state.attempt];
+const modelLabel = req => [...new Set([req.model, req.provider].filter(Boolean))].join(' · ') || '模型名称未记录';
+const requestOption = (req, index) => [String(index), '第 ' + (index + 1) + ' 次 · ' + modelLabel(req)];
+const titleSize = new ResizeObserver(entries => {
+  for (const {target} of entries) {
+    if (!target.isConnected) continue;
+    const limit = parseFloat(getComputedStyle(target).lineHeight) * 2;
+    target.nextElementSibling.hidden = target.scrollHeight <= limit + 1;
+  }
+});
+
+function updateRefreshButton() {
+  const latest = state.trace && state.traces.find(item => item.id === state.trace.id);
+  const changed = latest && (latest.stage_count > state.trace.stages.length ||
+    (latest.truncated && !state.trace.truncated));
+  refreshButton.classList.toggle('has-updates', !!changed);
+  refreshButton.textContent = refreshButton.disabled ? '刷新中' : changed ? '有更新' : '刷新';
+  refreshButton.title = changed ? '当前记录有新内容，点击刷新' : '更新列表和当前记录';
+}
 
 async function api(path, body) {
   if (!bridge?.apiGet) throw new Error('请从 AstrBot WebUI 的插件 Pages 打开此页面。');
@@ -60,12 +78,13 @@ async function choose(id, fromList = false) {
     if (state.trace?.id !== id) {
       Object.assign(compareSearch, {query:'', group:'same', page:0, open:false, manual:false, loading:false});
       Object.assign(state, {
-        tab:'overview', attempt:0, inputFilter:'all', inputQuery:'', left:null,
+        tab:'overview', attempt:0, inputFilter:'all', inputQuery:'', left:null, expandedTitle:false,
         toolCatalogScope:'request', toolPage:0, toolQuery:'', toolStatusFilter:'all',
         skillCatalogScope:'request', skillPage:0, skillQuery:'', skillStatusFilter:'all',
       });
     }
     state.trace = result.trace;
+    updateRefreshButton();
     state.attempt = Math.min(state.attempt, Math.max(0, requests(state.trace).length - 1));
     if (state.left?.id === id) state.left = result.trace;
     if (fromList && narrow.matches) setListCollapsed(true);
@@ -90,6 +109,7 @@ async function refresh(updateSelected = false) {
             || JSON.stringify(groups) !== JSON.stringify([...state.pinnedGroups]);
           const runtimeChanged = JSON.stringify(runtime) !== JSON.stringify(state.runtime);
           state.traces = traces;
+          updateRefreshButton();
           state.pinnedGroups = new Set(groups);
           state.runtime = runtime;
           const capture = document.querySelector('#capture-state');
@@ -283,8 +303,9 @@ function requestPicker(parent,inline=false) {
   const row = inline ? parent : el('div', null, 'toolbar request-picker');
   if(!inline)parent.append(row);
   const target = inline ? (state.tab === 'tools' ? 'tool-catalog' : 'skill-catalog') : null;
-  select('模型请求', list.map((r,i) => [String(i), `第 ${i+1} 次 · ${r.provider || '未知提供商'} · ${r.model || '默认模型'}`]),
-    String(state.attempt), value => openView(state.tab, Number(value), target), row);
+  const picker = select('模型请求', list.map(requestOption), String(state.attempt),
+    value => openView(state.tab, Number(value), target), row);
+  picker.title = picker.selectedOptions[0]?.textContent || '';
 }
 
 function render() {
@@ -299,7 +320,7 @@ function render() {
     state.tab==='tools'?[state.toolCatalogScope,state.toolPage,state.toolQuery,state.toolStatusFilter]:
     state.tab==='skills'?[state.skillCatalogScope,state.skillPage,state.skillQuery,state.skillStatusFilter]:
     state.tab==='input'?state.inputView:null]);
-  if(resetReading) { readingViews.clear();resetReading=false; }
+  if(resetReading) { readingViews.delete(readingKey);resetReading=false; }
   const saved=readingViews.get(readingKey);
   if(readingViews.size>40)readingViews.delete(readingViews.keys().next().value);
   renderedView=null;
@@ -314,27 +335,50 @@ function render() {
   const journey = document.querySelector('.journey');
   const railLeft = journey.scrollLeft;
   journey.replaceChildren();
+  titleSize.disconnect();
   selection.replaceChildren();
   if (state.trace) {
     const heading = el('div', null, 'selection-heading');
     const context = el('div', null, 'selection-context');
     const group = conversationGroup(state.trace);
-    const meta = [group.label, state.trace.sender_name || state.trace.sender_id, state.trace.started_at];
-    context.append(el('h2', state.trace.summary || '无文本消息'), el('small', meta.filter(Boolean).join(' · '), 'muted'));
+    const meta = [group.label, state.trace.chat_type === 'private' ? '' : state.trace.sender_name || state.trace.sender_id, state.trace.started_at];
+    const title = el('h2', state.trace.summary || '无文本消息');
+    title.id = 'selected-message';
+    context.append(title);
+    const expand = button('', () => {
+      state.expandedTitle = !state.expandedTitle;
+      showTitle();
+    }, context);
+    const showTitle = () => {
+      title.classList.toggle('compact', !state.expandedTitle);
+      expand.textContent = state.expandedTitle ? '收起消息' : '展开消息';
+      expand.setAttribute('aria-expanded', String(state.expandedTitle));
+    };
+    expand.className = 'text-link';
+    expand.setAttribute('aria-controls', title.id);
+    expand.hidden = true;
+    showTitle();
+    titleSize.observe(title);
+    context.append(el('small', meta.filter(Boolean).join(' · '), 'muted'));
     heading.append(context);
     const actions = el('div', null, 'toolbar selection-actions');
     heading.append(actions);
     button('导出预览', exportPreview, actions);
     selection.append(heading);
-    if (state.trace.stages?.length && state.tab !== 'overview' && state.tab !== 'settings') {
+    const blocks = state.tab === 'overview' || state.tab === 'settings' ? [] : buildJourney(state.trace);
+    if (blocks.length > 1) {
       journey.append(el('small', '流程', 'muted'));
-      for (const [index, block] of buildJourney(state.trace).entries()) {
+      for (const [index, block] of blocks.entries()) {
         if (index) journey.append(el('span', '→', 'muted'));
         const request = Number.isInteger(block.attempt);
-        const target = 'flow-' + state.trace.stages.indexOf(block.stages[0]);
-        const item = button(block.title, () => request
-          ? openView('input', block.attempt)
-          : openView('overview', undefined, target), journey);
+        const stageIndex = state.trace.stages.indexOf(block.stages[0]);
+        const tool = block.kind === 'tool';
+        const title = tool && block.stages[0].key === 'tool_end' ? '返回 · ' + block.title : block.title;
+        const item = button(title, () => {
+          if (request) return openView('input', block.attempt);
+          if (tool) return openView('tools', undefined, 'tool-event-' + stageIndex);
+          return openView('overview', undefined, 'flow-' + stageIndex);
+        }, journey);
         if (request && block.attempt === state.attempt) {
           item.className = 'active';
           item.setAttribute('aria-current', 'step');
@@ -664,7 +708,7 @@ function compare() {
   if (baseline.length) {
     const row = el('div', null, 'toolbar');
     origin.append(row);
-    select('模型请求', baseline.map((r,i) => [String(i), `第 ${i + 1} 次 · ${r.provider || '未知提供商'} · ${r.model || '默认模型'}`]),
+    select('模型请求', baseline.map(requestOption),
       String(state.leftAttempt), v => {
         state.leftAttempt = Number(v);
         compareSearch.manual = true;
@@ -809,7 +853,7 @@ function usage() {
   let reported = 0;
   const details = list.map(req => {
     const key = JSON.stringify([req.provider || '', req.model || '']);
-    const name = [...new Set([req.model, req.provider].filter(Boolean))].join(' · ') || '模型名称未记录';
+    const name = modelLabel(req);
     const summary = models.get(key) || {name, totals:{}, requests:0, reported:0, estimate:{}};
     summary.requests++;
     models.set(key, summary);
@@ -918,6 +962,7 @@ function settings() {
     state.trace = null;
     state.left = null;
     state.traces = [];
+    updateRefreshButton();
     renderList();
     render();
     await refresh();
@@ -962,9 +1007,9 @@ narrow.addEventListener('change', () => setListCollapsed(narrow.matches));
 recordsToggle.onclick = () => setListCollapsed(!document.body.classList.contains('records-collapsed'));
 refreshButton.onclick = async () => {
   refreshButton.disabled = true;
-  refreshButton.textContent = '刷新中';
+  updateRefreshButton();
   try { await refresh(true); }
-  finally { refreshButton.disabled = false; refreshButton.textContent = '刷新'; }
+  finally { refreshButton.disabled = false; updateRefreshButton(); }
 };
 document.querySelector('#search').oninput = () => {
   state.groupPages.clear();

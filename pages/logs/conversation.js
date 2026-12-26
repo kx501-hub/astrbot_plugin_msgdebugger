@@ -96,7 +96,8 @@ export function buildJourney(trace) {
     }
     last.stages.push(stage);
   }
-  return blocks;
+  return blocks.filter(block => block.stages.some(stage =>
+    stage.key !== 'plugin_change' || dataOf(stage).changed || dataOf(stage).error));
 }
 
 const changeLabels = {
@@ -173,6 +174,7 @@ export function overviewView(trace, parent, open) {
     row.append(time, el('span', null, 'flow-track'), detail);
     timeline.append(row);
     const heading = el('summary');
+    const actions = el('div', null, 'flow-actions');
     const info = [];
     const failed = events.some(stage => dataOf(stage).error &&
       !(stage.key === 'model_error' && dataOf(stage).error === 'GeneratorExit' &&
@@ -188,18 +190,20 @@ export function overviewView(trace, parent, open) {
       else if (data.response?.tools_call_name?.length) info.push('要求调用 ' + data.response.tools_call_name.join('、'));
       else info.push(response ? '模型已返回' : '尚无响应记录');
       if (data.duration_ms != null) info.push(data.duration_ms + ' ms');
-      button('查看输入', () => open('input', block.attempt), row).className = 'flow-link';
+      button('查看输入', () => open('input', block.attempt), actions).className = 'flow-link';
     } else if (block.kind === 'tool') {
       const end = events.find(stage => stage.key === 'tool_end');
       info.push(end ? (dataOf(end).error ? '执行失败' : '已收到结果') : '开始调用');
-      button('查看工具', () => open('tools', undefined, 'tool-event-' + stages.indexOf(first)), row).className = 'flow-link';
+      button('查看工具', () => open('tools', undefined, 'tool-event-' + stages.indexOf(first)), actions).className = 'flow-link';
     } else if (block.kind === 'echo') info.push(failed ? '复读异常' : '已记录复读操作');
     if (changes.length) {
       const names = [...new Set(changes.map(stage => dataOf(stage).source || '未知插件'))];
-      info.push(names.slice(0, 3).join('、') + (names.length > 3 ? ` 等 ${names.length} 个插件` : ''));
-      const host = row.querySelector('.flow-link') ? detail : row;
-      button('查看改动', () => open('plugins', undefined, 'plugin-' + stages.indexOf(changes[0])), host).className = 'flow-link';
+      const change = dataOf(changes[0]);
+      info.push(changes.length === 1 ? names[0] + (change.error ? ' 执行异常' : ' ' + pluginChanges(change).summary)
+        : names.slice(0, 3).join('、') + (names.length > 3 ? ` 等 ${names.length} 个插件` : ''));
+      button('查看改动', () => open('plugins', undefined, 'plugin-' + stages.indexOf(changes[0])), actions).className = 'flow-link';
     }
+    if (actions.childElementCount) row.append(actions);
     heading.append(el('strong', block.title));
     if (info.length) heading.append(el('span', info.join(' · '), 'muted'));
     detail.prepend(heading);
@@ -316,10 +320,11 @@ export function inputView(trace, req, state, parent, rerender, open) {
     if (common < messages.length) {
       const label = common === previous.length
         ? `新增 ${messages.length - common} 条` : `从 #${common + 1} 开始有变化`;
-      const change = button(label, () => jump(common), shortcuts);
+      const change = button(label, () => jump(common), top);
+      change.className = 'text-link';
       change.title = '与上一次请求相比，定位到第一条新增或不同的消息';
     } else {
-      shortcuts.append(el('small', common === previous.length ? '输入消息与上次相同' :
+      top.append(el('small', common === previous.length ? '输入消息与上次相同' :
         `比上次少了末尾 ${previous.length - common} 条消息`, 'muted'));
     }
   }
