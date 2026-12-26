@@ -99,6 +99,29 @@ export function buildJourney(trace) {
   return blocks;
 }
 
+const changeLabels = {
+  message:'消息正文', chain:'消息链', agent_messages:'代理消息', result:'待发送的回复',
+  response:'模型回复', arguments:'调用参数', stopped:'事件拦截状态', request:'模型请求',
+  system_prompt:'系统指令', prompt:'用户提示', contexts:'历史消息', extra_user_content_parts:'附加内容',
+  image_urls:'图片', audio_urls:'音频', tools:'工具定义', model:'模型',
+};
+
+export function pluginChanges({before, after}) {
+  const changedKeys = (a, b) => [...new Set([...Object.keys(a || {}), ...Object.keys(b || {})])]
+    .filter(key => JSON.stringify(a?.[key]) !== JSON.stringify(b?.[key]));
+  const keys = changedKeys(before, after);
+  const names = keys.flatMap(key => {
+    if (key !== 'request' || !before?.request || !after?.request ||
+        typeof before.request !== 'object' || typeof after.request !== 'object') return [key];
+    const changed = changedKeys(before.request, after.request);
+    return changed.length ? changed : [key];
+  });
+  return {
+    summary:names.length ? '改动了' + names.map(key => changeLabels[key] || key).join('、') : '检测到内容变化',
+    fields:keys.map(key => ({key, name:changeLabels[key] ? changeLabels[key] + '（' + key + '）' : key})),
+  };
+}
+
 export function overviewView(trace, parent, open) {
   const stages = trace.stages || [];
   const blocks = buildJourney(trace);
@@ -184,9 +207,7 @@ export function overviewView(trace, parent, open) {
       const data = dataOf(stage);
       let title = labels[stage.key] || stage.key;
       if (stage.key === 'plugin_change') {
-        const fields = Object.keys(data.after || {}).filter(key =>
-          JSON.stringify(data.before?.[key]) !== JSON.stringify(data.after?.[key]));
-        title = (data.source || '未知插件') + (data.error ? ' · 执行异常' : ' · 改动了 ' + fields.join('、'));
+        title = (data.source || '未知插件') + ' · ' + (data.error ? '执行异常' : pluginChanges(data).summary);
       }
       if (stage.key === 'tool_end' && data.error) title = '工具执行失败';
       if (stage.key === 'model_error' && data.error === 'GeneratorExit' &&

@@ -1,13 +1,22 @@
 import {el, card, raw, button, select, searchBox, hint, dataOf, scrollTopButton} from './ui.js';
 import {requestSkills} from './skills.js';
-import {conversationGroup, buildJourney, overviewView, inputView} from './conversation.js';
+import {conversationGroup, buildJourney, pluginChanges, overviewView, inputView} from './conversation.js';
 
 const bridge = window.AstrBotPluginPage;
 const tabs = [['overview','过程总览'],['input','模型输入'],['plugins','插件改动'],['tools','工具'],['skills','技能'],['compare','请求对比'],['usage','Token 与耗时'],['settings','复读与采集']];
 const narrow = window.matchMedia('(max-width:650px)');
 const recordsToggle = document.querySelector('#toggle-records');
 const refreshButton = document.querySelector('#refresh');
-const state = {traces:[], trace:null, tab:'overview', attempt:0, runtime:{}, inventory:null, left:null, leftAttempt:0, scope:'base', changesOnly:true, groupOpen:new Map(), groupPages:new Map(), pinnedGroups:new Set(), inputView:'chat', inputFilter:'all', inputQuery:'', decodeUnicode:true, collapseBase64:true, guideOpen:false, toolCatalogScope:'request', toolQuery:'', toolPage:0, toolStatusFilter:'all', skillCatalogScope:'request', skillQuery:'', skillPage:0, skillStatusFilter:'all'};
+const state = {
+  traces:[], trace:null, tab:'overview', attempt:0, runtime:{}, inventory:null,
+  left:null, leftAttempt:0, scope:'base', changesOnly:true,
+  groupOpen:new Map(), groupPages:new Map(), pinnedGroups:new Set(),
+  inputView:'chat', inputFilter:'all', inputQuery:'', decodeUnicode:true, collapseBase64:true,
+  toolCatalogScope:'request', toolQuery:'', toolPage:0, toolStatusFilter:'all',
+  skillCatalogScope:'request', skillQuery:'', skillPage:0, skillStatusFilter:'all',
+};
+let inventoryRequest = null;
+let inventoryError = '';
 let refreshing = null;
 let loadingDetail = false;
 let selectionVersion = 0;
@@ -238,11 +247,31 @@ async function changeTab(key) {
       compareSearch.open = true;
     }
   }
+  const live = (key === 'tools' && (!current() || state.toolCatalogScope === 'live')) ||
+    (key === 'skills' && (!current() || state.skillCatalogScope === 'local'));
+  const loading = live && !state.inventory ? loadInventory() : null;
+  const target = pendingTarget;
   render();
-  if (['tools','skills'].includes(key) && !state.inventory) {
-    state.inventory = await api('inventory');
-    if (state.tab === key) render();
+  if (loading) {
+    const loadingView = renderedView;
+    await loading;
+    if (state.tab === key) {
+      if (renderedView === loadingView) pendingTarget = target;
+      render();
+    }
   }
+}
+
+async function loadInventory() {
+  if (!inventoryRequest) {
+    inventoryError = '';
+    inventoryRequest = api('inventory').then(data => {
+      state.inventory = data;
+    }).catch(error => {
+      inventoryError = '读取目录失败，请点击“刷新目录”重试。' + error.message;
+    }).finally(() => { inventoryRequest = null; });
+  }
+  await inventoryRequest;
 }
 
 
@@ -253,7 +282,9 @@ function requestPicker(parent,inline=false) {
   }
   const row = inline ? parent : el('div', null, 'toolbar request-picker');
   if(!inline)parent.append(row);
-  select('模型请求',list.map((r,i) => [String(i),`第 ${i+1} 次 · ${r.provider || '未知提供商'} · ${r.model || '默认模型'}`]),String(state.attempt),v => openView(state.tab,Number(v)),row);
+  const target = inline ? (state.tab === 'tools' ? 'tool-catalog' : 'skill-catalog') : null;
+  select('模型请求', list.map((r,i) => [String(i), `第 ${i+1} 次 · ${r.provider || '未知提供商'} · ${r.model || '默认模型'}`]),
+    String(state.attempt), value => openView(state.tab, Number(value), target), row);
 }
 
 function render() {
@@ -280,8 +311,9 @@ function render() {
     item.setAttribute('aria-current',state.tab === key ? 'page' : 'false');
   }
   const selection = document.querySelector('#selection');
-  const previousRail = selection.querySelector('.journey');
-  const railLeft = previousRail?.scrollLeft || 0;
+  const journey = document.querySelector('.journey');
+  const railLeft = journey.scrollLeft;
+  journey.replaceChildren();
   selection.replaceChildren();
   if (state.trace) {
     const heading = el('div', null, 'selection-heading');
@@ -294,9 +326,7 @@ function render() {
     heading.append(actions);
     button('导出预览', exportPreview, actions);
     selection.append(heading);
-    if (state.tab !== 'overview' && state.tab !== 'settings') {
-      const journey = el('div', null, 'journey');
-      journey.setAttribute('aria-label', '本记录执行流程');
+    if (state.trace.stages?.length && state.tab !== 'overview' && state.tab !== 'settings') {
       journey.append(el('small', '流程', 'muted'));
       for (const [index, block] of buildJourney(state.trace).entries()) {
         if (index) journey.append(el('span', '→', 'muted'));
@@ -310,7 +340,6 @@ function render() {
           item.setAttribute('aria-current', 'step');
         }
       }
-      selection.append(journey);
       journey.scrollLeft = railLeft;
       const active = journey.querySelector('.active');
       if (active && (active.offsetLeft < journey.scrollLeft ||
@@ -351,7 +380,9 @@ function render() {
     const target = targetId ? document.getElementById(targetId) ||
       content.querySelector('[data-return-id="' + CSS.escape(targetId) + '"]') : null;
     if(target) {
-      if(target.tagName==='DETAILS')target.open=true;
+      if (target.tagName === 'DETAILS') target.open = true;
+      const instruction = target.querySelector('.message-instruction');
+      if (instruction) instruction.open = true;
       target.tabIndex=-1;target.focus({preventScroll:true});
       target.scrollIntoView({block:'start',behavior:'instant'});
     }
@@ -368,47 +399,64 @@ function input() {
 }
 
 function plugins() {
-  const row = el('div',null,'toolbar'); content.append(row);
-  select('显示',[['changed','有改动或异常'],['all','所有已观测执行']],state.changesOnly?'changed':'all',v=>{state.changesOnly=v==='changed';render();},row);
-  const stages = state.trace.stages.filter(s=>s.key==='extension'||(s.key==='plugin_change'&&(!state.changesOnly||dataOf(s).changed||dataOf(s).error)));
-  if(!stages.length) content.append(el('div','此筛选下没有插件改动记录。未记录不代表插件没有运行。','empty'));
-  for(const stage of stages) {
-    const data=dataOf(stage);
-    const box=card(data.source || data.report?.source || '来源未知',content);
-    box.id=`plugin-${state.trace.stages.indexOf(stage)}`;box.dataset.readKey=box.id;
-    box.append(el('span',stage.key==='extension'?'插件自行报告':'运行前后对比','badge'));
-    box.append(el('p',`${data.handler || ''} ${data.hook || ''}`));
-    if(data.duration_ms!==undefined) box.append(el('small',`${data.duration_ms} ms`,'muted'));
-    if(data.error) box.append(el('p',data.error,'bad'));
-    if(data.changed) {
-      const diff=el('details');
-      diff.append(el('summary','变化内容 · − 删除 / + 新增'));
-      const pre=el('pre');diff.append(pre);box.append(diff);
-      for(const line of data.diff?.lines || []) pre.append(el('span',line,'diff-line'+(line.startsWith('+')?' add':line.startsWith('-')?' remove':'')));
-      if(!data.diff) hint('请重新打开这条记录以加载差异。',diff);
-      if(data.diff?.truncated) hint('差异过长，已截断；请结合下方修改前后内容查看。',diff);
-      for(const key of new Set([...Object.keys(data.before||{}),...Object.keys(data.after||{})])) {
-        if(JSON.stringify(data.before?.[key])===JSON.stringify(data.after?.[key])) continue;
-        raw(`${key} · 修改前`,data.before?.[key],box);
-        raw(`${key} · 修改后`,data.after?.[key],box);
+  const row = el('div', null, 'toolbar');
+  content.append(row);
+  select('显示', [['changed','有改动或异常'], ['all','所有执行记录']], state.changesOnly ? 'changed' : 'all',
+    value => { state.changesOnly = value === 'changed'; render(); }, row);
+  const entries = state.trace.stages.filter(stage => stage.key === 'extension' ||
+    (stage.key === 'plugin_change' && (!state.changesOnly || dataOf(stage).changed || dataOf(stage).error)));
+  row.append(el('small', '整条记录 · ' + entries.length + ' 条', 'muted'));
+  if (!entries.length) {
+    content.append(el('div', state.changesOnly ? '没有记录到插件改动或异常。可切换到“所有执行记录”查看其他插件活动。'
+      : '没有采集到插件执行记录。', 'empty'));
+    return;
+  }
+
+  for (const stage of entries) {
+    const data = dataOf(stage);
+    const box = card(data.source || data.report?.source || '来源未知', content);
+    box.id = 'plugin-' + state.trace.stages.indexOf(stage);
+    box.dataset.readKey = box.id;
+    const meta = [stage.at?.split(' ').at(-1), data.duration_ms != null ? data.duration_ms + ' ms' : '',
+      stage.key === 'extension' ? '插件自行报告' : ''];
+    box.querySelector('h3').append(el('small', meta.filter(Boolean).join(' · '), 'muted'));
+    if (data.error) box.append(el('p', data.error, 'bad'));
+    if (data.changed) {
+      const changes = pluginChanges(data);
+      box.append(el('p', changes.summary));
+      const diff = el('details');
+      diff.append(el('summary', '变化内容  ·  − 删除 / + 新增'));
+      box.append(diff);
+      if (data.diff?.lines?.length) {
+        const pre = el('pre');
+        for (const line of data.diff.lines) {
+          const kind = line.startsWith('+') ? ' add' : line.startsWith('-') ? ' remove' : '';
+          pre.append(el('span', line, 'diff-line' + kind));
+        }
+        diff.append(pre);
+      } else hint('没有可显示的逐行差异，请查看修改前后的内容。', diff);
+      if (data.diff?.truncated) hint('差异过长，已截断。请结合下方内容查看。', diff);
+      for (const {key, name} of changes.fields) {
+        raw(name + ' · 修改前', data.before?.[key] === undefined ? '无此字段' : data.before[key], box);
+        raw(name + ' · 修改后', data.after?.[key] === undefined ? '无此字段' : data.after[key], box);
       }
-    } else if(stage.key!=='extension') box.append(el('p','未观察到所采集字段变化。','muted'));
-    if(data.yielded) raw('插件产出的结果',data.yielded,box);
-    if(data.report) raw('补充报告',data.report,box);
+    } else if (stage.key !== 'extension') box.append(el('p', '采集的字段没有变化。', 'muted'));
+    if (data.yielded) raw('插件返回的结果', data.yielded, box);
+    if (data.report) raw('补充报告', data.report, box);
+    const handler = [data.hook, data.handler].filter(Boolean).join(' · ');
+    if (handler) box.append(el('small', handler, 'muted'));
   }
 }
 
 function tools() {
-  const offered=current()?.tools || [];
-  const called=(state.trace?.stages||[]).filter(s=>s.key==='tool_start').map(dataOf);
-  const names=new Set(called.map(c=>c.tool?.name));
-  const hasRequest=!!current();
+  const names = new Set();
   const executions=[];
   const pending=new Map();
   for(const stage of (state.trace?.stages||[]).filter(s=>s.key==='tool_start'||s.key==='tool_end')) {
     const data=dataOf(stage);
     const key=`${data.agent_scope||'main'}\u0000${data.tool?.name||'未知工具'}`;
     if(stage.key==='tool_start') {
+      if (data.tool?.name) names.add(data.tool.name);
       const execution={name:data.tool?.name||'未知工具',scope:data.agent_scope||'main',start:data,end:null,events:[stage]};
       executions.push(execution);
       if(!pending.has(key))pending.set(key,[]);
@@ -421,7 +469,12 @@ function tools() {
       } else executions.push({name:data.tool?.name||'未知工具',scope:data.agent_scope||'main',start:null,end:data,events:[stage]});
     }
   }
-  content.append(el('h2',`工具执行记录 · 整条记录 · ${executions.length} 次`));
+  const heading = el('h2', '工具执行记录');
+  heading.append(el('small', '整条记录 · ' + executions.length + ' 次', 'muted'));
+  content.append(heading);
+  if (executions.length) {
+    button('跳到工具目录', () => document.getElementById('tool-catalog').scrollIntoView({block:'start'}), heading).className = 'text-link';
+  }
   if(executions.length) raw('工具记录说明','同一主/子代理范围内的同名工具按采集顺序配对，并发时不能保证一一对应。“未采集到返回”可能是仍在执行、记录被截断，或该路径没有结束事件。',content);
   else content.append(el('div',state.trace?'这条记录没有观测到实际工具执行。':'选择一条记录后查看实际工具执行。','empty'));
   for(const [index,execution] of executions.entries()) {
@@ -430,98 +483,163 @@ function tools() {
     box.dataset.readKey=`tool-execution-${index}`;
     box.id = 'tool-event-' + state.trace.stages.indexOf(execution.events[0]);
     if (execution.events[1]) box.dataset.returnId = 'tool-event-' + state.trace.stages.indexOf(execution.events[1]);
-    const status=execution.end?.error?'执行失败':execution.start&&execution.end?'已采集到返回':execution.start?'未采集到返回':'缺少开始记录';
-    box.append(el('span',status,'badge'));
+    const status = execution.end?.error ? '执行失败' : execution.start && execution.end ? '已返回'
+      : execution.start ? '未采集到返回' : '缺少开始记录';
+    const title = box.querySelector('h3');
+    title.append(el('small', status, execution.end?.error ? 'bad' : execution.start && execution.end ? 'good' : 'muted'));
+    const source = execution.start?.tool?.source || execution.end?.tool?.source;
+    if (source) title.append(el('small', source, 'muted'));
     const args=execution.start?.arguments??execution.end?.arguments;
     if(args!==undefined)raw('调用参数',args,box);
     if(execution.end?.error)box.append(el('p',execution.end.error,'bad'));
     if(execution.end&&execution.end.result!==undefined)raw('工具返回',execution.end.result,box);
     raw('原始采集数据',{start:execution.start,end:execution.end},box);
   }
-  const catalogTitle = el('h2', hasRequest && state.toolCatalogScope === 'request'
-    ? `工具目录 · 请求 ${state.attempt + 1}` : '工具目录 · 当前注册', 'tool-catalog-heading');
-  catalogTitle.id = 'tool-catalog';
-  content.append(catalogTitle);
-  content.append(el('p',hasRequest&&state.toolCatalogScope==='request'?'当前请求提供给模型的工具；实际执行见上方记录。':'当前实时注册的工具目录，历史请求的工具以请求快照为准。','muted'));
-  const catalogControls=el('div',null,'toolbar');content.append(catalogControls);
-  requestPicker(catalogControls,true);
-  if(hasRequest) select('查看',[['request',`本次请求 · ${offered.length}`],['live',`实时注册 · ${(state.inventory?.tools||[]).length}`]],state.toolCatalogScope,v=>{
-    state.toolQuery='';state.toolPage=0;
-    state.toolCatalogScope=v;render();
-  },catalogControls);
-  else state.toolCatalogScope='live';
-  select('启用状态',[['all','全部'],['enabled','已启用'],['disabled','未启用']],state.toolStatusFilter,v=>{state.toolStatusFilter=v;state.toolPage=0;render();},catalogControls);
-  searchBox('搜索工具名、说明或来源',state.toolQuery,value=>{state.toolQuery=value;state.toolPage=0;render();},catalogControls);
-  const source=state.toolCatalogScope==='request'&&hasRequest?offered:(state.inventory?.tools||[]);
-  const query=state.toolQuery.trim().toLowerCase();
-  const filtered=source.filter(tool=>
-    (state.toolStatusFilter==='all'||(state.toolStatusFilter==='enabled'?tool.active===true:tool.active===false))&&
-    `${tool.name||''} ${tool.description||''} ${tool.source||''}`.toLowerCase().includes(query)
-  );
-  const pages=Math.max(1,Math.ceil(filtered.length/20));state.toolPage=Math.min(state.toolPage,pages-1);
-  content.append(el('p',`${state.toolCatalogScope==='request'&&hasRequest?`请求 ${state.attempt+1} 提供给模型的工具`:'当前实时注册'} ${source.length} 个 · 当前显示 ${filtered.length} 个匹配项`,'muted'));
-  if(!filtered.length) content.append(el('div',source.length?'没有符合搜索条件的工具。':state.toolCatalogScope==='request'?'这次请求没有提供工具。可切换到“实时注册”查看全部目录。':state.inventory?'没有可显示的工具。':'正在加载工具目录…','empty'));
-  for(const tool of filtered.slice(state.toolPage*20,state.toolPage*20+20)) {
-    const box=card(tool.name,content);box.dataset.readKey=`tool-${tool.name}`;
-    box.append(el('span',state.toolCatalogScope==='request'&&hasRequest?'本次提供':'当前注册','badge'));
-    if(names.has(tool.name)) box.append(el('span','本次对话已调用','badge'));
-    if(tool.active===false) box.append(el('span','未启用','badge'));
-    box.append(el('p',tool.description),el('small',`来源：${tool.source}`,'muted'));
-    raw('参数定义',tool.parameters,box);
-  }
-  if(filtered.length>20) {
-    const pager=el('div',null,'toolbar');content.append(pager);
-    button('上一页',()=>{state.toolPage--;render();},pager).disabled=state.toolPage===0;
-    pager.append(el('small',`${state.toolPage+1} / ${pages}`));
-    button('下一页',()=>{state.toolPage++;render();},pager).disabled=state.toolPage+1>=pages;
-  }
-  for(const error of state.inventory?.errors||[]) hint(error,content);
+  catalog('tool', names);
 }
 
 function skills() {
-  const req=current();
-  const offered=requestSkills(req?.messages || []);
-  const list=state.inventory?.skills || [];
-  const enabled=list.filter(s=>s.active===true).length;
-  content.append(el('h2',req&&state.skillCatalogScope==='request'?`技能目录 · 请求 ${state.attempt+1}`:'技能目录 · 本地文件'));
-  content.append(el('p',req&&state.skillCatalogScope==='request'?'选中请求的 system / developer 指令中携带的技能目录。携带目录不代表模型读取或执行了技能。':'当前本地技能文件、开关和所属插件状态。请求实际携带的技能以请求快照为准。','muted'));
-  const controls=el('div',null,'toolbar');content.append(controls);
-  requestPicker(controls,true);
-  if(req) select('查看',[['request',`本次请求包含 · ${offered.length}`],['local',`本地文件 · ${list.length}`]],state.skillCatalogScope,v=>{state.skillCatalogScope=v;state.skillPage=0;render();},controls);
-  else state.skillCatalogScope='local';
-  select('启用状态',[['all','全部'],['enabled','已启用'],['disabled','未启用']],state.skillStatusFilter,v=>{state.skillStatusFilter=v;state.skillPage=0;render();},controls);
-  searchBox('搜索技能名、说明或来源',state.skillQuery,value=>{state.skillQuery=value;state.skillPage=0;render();},controls);
-  if(state.skillCatalogScope==='local') button('刷新当前目录',async()=>{state.inventory=await api('inventory');render();},controls);
-  const source=state.skillCatalogScope==='request'&&req?offered:list;
-  const query=state.skillQuery.trim().toLowerCase();
-  const filtered=source.filter(skill=>{
-    const isEnabled=state.skillCatalogScope==='request'&&req?true:skill.active===true;
-    const isDisabled=state.skillCatalogScope==='request'&&req?false:skill.active===false;
-    return (state.skillStatusFilter==='all'||(state.skillStatusFilter==='enabled'?isEnabled:isDisabled))&&
-      `${skill.name||''} ${skill.description||''} ${skill.path||''} ${skill.plugin_name||''} ${skill.source_label||''} ${skill.source_type||''}`.toLowerCase().includes(query);
+  catalog('skill');
+}
+
+function catalog(type, called = new Set()) {
+  const isTool = type === 'tool';
+  const name = isTool ? '工具' : '技能';
+  const req = current();
+  const live = isTool ? 'live' : 'local';
+  const liveLabel = isTool ? '实时注册' : '本地文件';
+  const scopeKey = type + 'CatalogScope';
+  const pageKey = type + 'Page';
+  const queryKey = type + 'Query';
+  const filterKey = type + 'StatusFilter';
+  const inRequest = !!req && state[scopeKey] === 'request';
+  const offered = isTool ? (req?.tools || []) : requestSkills(req?.messages || []);
+  const local = state.inventory?.[type + 's'];
+  const source = inRequest ? offered : (local || []);
+  const title = el('h2', name + '目录', 'catalog-heading');
+  title.id = type + '-catalog';
+  content.append(title);
+  const controls = el('div', null, 'toolbar catalog-scope');
+  content.append(controls);
+  if (req) {
+    const modes = el('div', null, 'view-switch');
+    controls.append(modes);
+    for (const [scope, label] of [['request', '本次请求'], [live, liveLabel]]) {
+      const toggle = button(label, () => {
+        if (scope === state[scopeKey]) return;
+        state[scopeKey] = scope;
+        state[pageKey] = 0;
+        state[queryKey] = '';
+        state[filterKey] = 'all';
+        return openView(state.tab, undefined, title.id);
+      }, modes);
+      toggle.setAttribute('aria-pressed', String(scope === state[scopeKey]));
+    }
+    if (inRequest) requestPicker(controls, true);
+  } else controls.append(el('strong', liveLabel));
+  if (!inRequest) {
+    const reload = button('刷新目录', async () => {
+      await loadInventory();
+      if (title.isConnected) render();
+    }, controls);
+    reload.disabled = !!inventoryRequest;
+  }
+  const explanation = inRequest
+    ? (isTool ? '这些工具随选中的请求提供给模型。调用情况见上方执行记录。'
+      : '从所选请求的 system 和 developer 指令中识别。模型看到目录后不一定会读取技能。')
+    : (isTool ? '当前注册的工具可能与历史请求不同。'
+      : '启用状态同时考虑技能开关和所属插件。每次请求还可能受人格或配置限制。');
+  content.append(el('p', explanation, 'catalog-note muted'));
+  if (!inRequest && !local) {
+    content.append(el('div', inventoryError || '正在加载目录…', 'empty'));
+    return;
+  }
+  if (!inRequest) {
+    for (const error of state.inventory?.errors || []) hint(error, content);
+    if (inventoryError) hint(inventoryError, content);
+  }
+  const enabled = item => {
+    if (isTool || !item.plugin_name || item.active === false) return item.active;
+    if (item.plugin_registered === false || item.plugin_active === false) return false;
+    if (item.plugin_active === true) return item.active;
+    return null;
+  };
+  const filters = el('div', null, 'toolbar catalog-filters');
+  content.append(filters);
+  if (!inRequest) select('状态', [['all','全部'], ['enabled','已启用'], ['disabled','未启用']],
+    state[filterKey], value => {
+      state[filterKey] = value;
+      state[pageKey] = 0;
+      render();
+    }, filters);
+  searchBox('名称、说明或来源', state[queryKey], value => {
+    state[queryKey] = value;
+    state[pageKey] = 0;
+    render();
+  }, filters);
+  const query = state[queryKey].trim().toLowerCase();
+  const filtered = source.filter(item => {
+    if (inRequest || state[filterKey] === 'all' || enabled(item) === (state[filterKey] === 'enabled')) {
+      return [item.name, item.description, item.source, item.plugin_name, item.source_label, item.source_type, item.path]
+        .join(' ').toLowerCase().includes(query);
+    }
+    return false;
   });
-  const pages=Math.max(1,Math.ceil(filtered.length/20));state.skillPage=Math.min(state.skillPage,pages-1);
-  content.append(el('p',state.skillCatalogScope==='request'&&req?`本次携带 ${offered.length} 项 · 当前显示 ${filtered.length} 项`:`本地文件 ${list.length} 项 · 技能开关开启 ${enabled} 项 · 当前显示 ${filtered.length} 项`,'muted'));
-  if(!filtered.length) content.append(el('div',source.length?'没有符合筛选条件的技能。':state.skillCatalogScope==='request'?'这次请求没有识别到技能目录。':state.inventory?'当前没有可读取的技能。':'正在加载技能目录…','empty'));
-  for(const skill of filtered.slice(state.skillPage*20,state.skillPage*20+20)) {
-    const box=card(skill.name,content);box.dataset.readKey=`skill-${skill.path||skill.name}`;
-    if(state.skillCatalogScope==='request'&&req) {
-      box.append(el('span',`本次请求包含 · 消息 #${skill.messageIndex+1}`,'badge'));
-      box.append(el('p',skill.description),el('small',skill.path,'muted'));
-    } else {
-      box.append(el('span',skill.active===true?'技能开关：开':skill.active===false?'技能开关：关':'技能开关：未知','badge'));
-      if(skill.plugin_name) box.append(el('span',skill.plugin_registered===false?'所属插件未注册':skill.plugin_active===false?'所属插件已停用':skill.plugin_active===true?'所属插件已启用':'所属插件状态未知，请刷新','badge'));
-      box.append(el('p',skill.description),el('small',`来源：${skill.plugin_name||skill.source_label||skill.source_type} · ${skill.path}`,'muted'));
-      raw('SKILL.md 当前内容',skill.content ?? skill.content_error ?? '没有本地文件',box);
+  const pages = Math.max(1, Math.ceil(filtered.length / 20));
+  const page = Math.min(state[pageKey], pages - 1);
+  state[pageKey] = page;
+  const pager = el('div', null, 'toolbar catalog-pager');
+  filters.append(pager);
+  pager.append(el('small', filtered.length === source.length
+    ? `共 ${source.length} 项` : `匹配 ${filtered.length} / ${source.length} 项`, 'muted'));
+  if (pages > 1) {
+    button('上一页', () => { state[pageKey]--; pendingTarget = title.id; render(); }, pager).disabled = page === 0;
+    pager.append(el('small', `${page + 1} / ${pages}`));
+    button('下一页', () => { state[pageKey]++; pendingTarget = title.id; render(); }, pager).disabled = page + 1 >= pages;
+  }
+  if (!filtered.length) {
+    const empty = inRequest ? (isTool ? '这次请求没有提供工具。' : '这次请求没有识别到技能目录。') :
+      '当前没有可显示的' + name + '。';
+    content.append(el('div', source.length ? '没有符合筛选条件的' + name + '。' : empty, 'empty'));
+    return;
+  }
+  const list = el('div', null, 'catalog-list');
+  content.append(list);
+  for (const item of filtered.slice(page * 20, page * 20 + 20)) {
+    const box = el('article', null, 'catalog-item');
+    list.append(box);
+    box.dataset.readKey = type + '-' + (item.path || item.name);
+    const heading = el('h3', item.name || '未命名' + name);
+    box.append(heading);
+    if (isTool && called.has(item.name)) heading.append(el('span', '本条记录已调用', 'badge'));
+    if (inRequest && !isTool) {
+      const link = button('消息 #' + (item.messageIndex + 1), () => {
+        state.inputView = 'chat';
+        state.inputFilter = 'all';
+        state.inputQuery = '';
+        return openView('input', undefined, 'input-message-' + item.messageIndex);
+      }, heading);
+      link.className = 'text-link';
+    }
+    if (!inRequest) {
+      const active = enabled(item);
+      const status = active === true ? '已启用' : active === false ? '未启用' : '状态未知';
+      heading.append(el('small', status, active ? 'good' : 'muted'));
+      if (!isTool && item.plugin_name && item.active === true && active !== true) {
+        const owner = item.plugin_registered === false ? '插件未注册' :
+          item.plugin_active === false ? '插件已停用' : '插件状态未知';
+        heading.append(el('small', '技能开关已开，' + owner, 'muted'));
+      }
+    }
+    if (item.description) box.append(el('p', item.description));
+    const source = item.source || item.plugin_name || item.source_label || item.source_type;
+    if (source) box.append(el('small', '来源 · ' + (source === 'local' ? '本地' : source), 'muted'));
+    if (isTool) raw('参数定义', item.parameters || {}, box);
+    else {
+      if (item.path) raw('文件路径', item.path, box);
+      if (!inRequest) raw('SKILL.md 当前内容', item.content ?? item.content_error ?? '没有本地文件', box);
     }
   }
-  if(filtered.length>20) {
-    const pager=el('div',null,'toolbar');content.append(pager);
-    button('上一页',()=>{state.skillPage--;render();},pager).disabled=state.skillPage===0;
-    pager.append(el('small',`${state.skillPage+1} / ${pages}`));
-    button('下一页',()=>{state.skillPage++;render();},pager).disabled=state.skillPage+1>=pages;
-  }
-  for(const error of state.inventory?.errors||[]) hint(error,content);
 }
 
 function compare() {
@@ -673,93 +791,161 @@ function compare() {
 
 
 function usage() {
-  const list=requests(state.trace);
-  const responses=state.trace.stages.filter(s=>s.key==='model_response').map(dataOf);
-  let reported=0;
-  const requestEstimates=new Map();
-  const models=new Map();
-  for(const req of list) {
-    const key=JSON.stringify([req.provider||'',req.model||'']);
-    const summary=models.get(key)||{name:`${req.model||'未知模型'}${req.provider?` · ${req.provider}`:''}`,input:0,output:0,cached:0,requests:0,reported:0,counts:{input:0,output:0,cached:0},estimate:{系统指令:0,用户消息:0,历史回复:0,工具结果:0,其他:0,工具定义:0}};
-    summary.requests++;
-    models.set(key,summary);
-    const segments={系统指令:[],用户消息:[],历史回复:[],工具结果:[],其他:[],工具定义:req.tools||[]};
-    for(const message of req.messages||[]) (segments[{system:'系统指令',developer:'系统指令',user:'用户消息',assistant:'历史回复',tool:'工具结果'}[message.role]||'其他']).push(message);
-    const estimates={};
-    for(const [name,items]of Object.entries(segments)) {
-      estimates[name]=items.length?Math.ceil(JSON.stringify(items).length/4):0;
-      summary.estimate[name]+=estimates[name];
-    }
-    requestEstimates.set(req,estimates);
-    const u=responses.find(r=>r.attempt_id===req.attempt_id)?.response?.usage;
-    if(!u)continue;
-    reported++;
-    summary.reported++;
-    const values={input:u.input??(u.input_other!=null&&u.input_cached!=null?Number(u.input_other)+Number(u.input_cached):null),output:u.output,cached:u.input_cached};
-    for(const [field,value]of Object.entries(values)) {
-      if(value==null||!Number.isFinite(Number(value)))continue;
-      summary[field]+=Number(value);summary.counts[field]++;
-    }
-  }
-  if(!models.size) {
-    content.append(el('h2','Token 与耗时'),el('div','这条记录没有模型请求快照，无法汇总 Token 用量与耗时。','empty'));
+  const list = requests(state.trace);
+  if (!list.length) {
+    content.append(el('h2', 'Token 与耗时'), el('div', '这条记录没有模型请求快照，无法汇总用量和耗时。', 'empty'));
     return;
   }
-  content.append(el('p',`整条记录 · ${reported} / ${list.length} 次请求返回用量。缓存命中已包含在输入中。`,'muted'));
-  raw('用量与粗估说明','API 返回用量只累计已提供的数据；缺失、失败、截断或内部重试可能使统计不完整。内容粗估按序列化字符数 ÷ 4 累加，只包含输入消息和工具定义，不能用于确认账单。',content);
-  for(const summary of models.values()) {
-    const box=card(summary.name,content);box.className+=' usage-model';
-    box.querySelector('h3').append(el('small',`${summary.requests} 次请求 · 回报 ${summary.reported} 次`,'muted'));
-    const reportedValues=[['累计输入','input'],['累计输出','output'],['缓存命中','cached']].map(([label,field])=>`${label} ${summary.counts[field]?summary[field].toLocaleString():'未提供'}`);
-    const reportedLine=el('p',null,'usage-line');reportedLine.append(el('strong','API 返回用量（累计）：'),el('span',reportedValues.join(' · ')));box.append(reportedLine);
-    const estimatedValues=Object.entries(summary.estimate).map(([name,value])=>`${name} ≈ ${value.toLocaleString()}`);
-    const estimatedLine=el('p',null,'usage-line');estimatedLine.append(el('strong','内容分布粗估：'),el('span',estimatedValues.join(' · ')));box.append(estimatedLine);
+  const responses = new Map();
+  for (const stage of state.trace.stages) {
+    if (!['model_response', 'model_error', 'model_interrupted'].includes(stage.key)) continue;
+    const data = dataOf(stage);
+    if (stage.key === 'model_response' || !responses.has(data.attempt_id)) responses.set(data.attempt_id, data);
   }
-  content.append(el('h2','逐次请求'));
-  for(const req of list) {
-    const response=responses.find(r=>r.attempt_id===req.attempt_id);
-    const u=response?.response?.usage;
-    const box=card(`请求 ${list.indexOf(req)+1} · ${req.provider||'未知提供商'}`,content);
-    box.dataset.readKey=`usage-${req.attempt_id}`;
-    if(u) {
-      const input=u.input ?? ((u.input_other||0)+(u.input_cached||0));
-      box.append(el('p',`服务商回报：输入 ${input} · 输出 ${u.output??'未提供'} · 缓存输入 ${u.input_cached??'未提供'}`));
-    } else box.append(el('p','服务商未提供用量；不会计为零。','muted'));
-    box.append(el('p',`请求耗时：${response?.duration_ms ?? '未记录'} ms`));
-    raw('内容分布粗估（序列化字符数 ÷ 4，非模型分词）',requestEstimates.get(req),box);
+  const models = new Map();
+  const labels = {input:'输入', output:'输出', cached:'缓存命中'};
+  const roles = {system:'系统指令', developer:'系统指令', user:'用户消息', assistant:'历史回复', tool:'工具结果'};
+  const format = value => value == null ? '未提供' : value.toLocaleString();
+  let reported = 0;
+  const details = list.map(req => {
+    const key = JSON.stringify([req.provider || '', req.model || '']);
+    const name = [...new Set([req.model, req.provider].filter(Boolean))].join(' · ') || '模型名称未记录';
+    const summary = models.get(key) || {name, totals:{}, requests:0, reported:0, estimate:{}};
+    summary.requests++;
+    models.set(key, summary);
+    const segments = {系统指令:[], 用户消息:[], 历史回复:[], 工具结果:[], 其他:[], 工具定义:req.tools || []};
+    for (const message of req.messages || []) (segments[roles[message?.role]] || segments.其他).push(message);
+    const estimates = {};
+    for (const [field, items] of Object.entries(segments)) {
+      estimates[field] = items.length ? Math.ceil(JSON.stringify(items).length / 4) : 0;
+      summary.estimate[field] = (summary.estimate[field] || 0) + estimates[field];
+    }
+    const response = responses.get(req.attempt_id);
+    const usage = response?.response?.usage || {};
+    const input = usage.input ?? (usage.input_other != null && usage.input_cached != null
+      ? Number(usage.input_other) + Number(usage.input_cached) : null);
+    const values = {};
+    for (const [field, value] of Object.entries({input, output:usage.output, cached:usage.input_cached})) {
+      if (value == null || !Number.isFinite(Number(value))) continue;
+      values[field] = Number(value);
+      summary.totals[field] = (summary.totals[field] || 0) + values[field];
+    }
+    if (Object.keys(values).length) {
+      reported++;
+      summary.reported++;
+    }
+    return {name, req, response, values, estimates};
+  });
+
+  content.append(el('p', '整条记录 · ' + reported + ' / ' + list.length + ' 次请求返回用量。缓存命中已包含在输入中。', 'muted'));
+  raw('如何计算用量和粗估值', '只累计服务商实际返回的数字。缺失、失败、截断或内部重试都可能让统计不完整。内容分布按输入消息和工具定义的 JSON 字符数除以 4 粗估，不能用于核对账单。', content);
+  for (const summary of models.values()) {
+    const box = card(summary.name, content);
+    box.classList.add('usage-model');
+    box.querySelector('h3').append(el('small', summary.requests + ' 次请求 · 回报 ' + summary.reported + ' 次', 'muted'));
+    const reportedLine = el('p', null, 'usage-line');
+    const totals = Object.entries(labels).map(([field, label]) => label + ' ' + format(summary.totals[field]));
+    reportedLine.append(el('strong', '服务商累计用量　'), el('span', totals.join(' · ')));
+    const estimatedLine = el('p', null, 'usage-line');
+    const estimates = Object.entries(summary.estimate).map(([name, value]) => name + ' ≈ ' + format(value));
+    estimatedLine.append(el('strong', '内容分布粗估　'), el('span', estimates.join(' · ')));
+    box.append(reportedLine, estimatedLine);
+  }
+  content.append(el('h2', '逐次请求'));
+  for (const [index, {name, req, response, values, estimates}] of details.entries()) {
+    const box = card('请求 ' + (index + 1) + ' · ' + name, content);
+    box.dataset.readKey = 'usage-' + req.attempt_id;
+    const heading = box.querySelector('h3');
+    const time = response?.duration_ms;
+    heading.append(el('small', time == null ? '耗时未记录' : time + ' ms', 'muted'));
+    button('查看输入', () => openView('input', index), heading).className = 'text-link';
+    if (Object.keys(values).length) {
+      const parts = Object.entries(labels).map(([field, label]) => label + ' ' + format(values[field]));
+      box.append(el('p', parts.join(' · ')));
+    } else box.append(el('p', '没有采集到服务商返回的用量。', 'muted'));
+    raw('内容分布粗估', estimates, box);
   }
 }
 
 function settings() {
-  const r=state.runtime;
-  const box=card('复读探针',content);
-  box.append(el('p',`当前：${r.echo||'未知'} · ${r.send_mode==='proactive'?'主动发送':'被动回复'} · ${r.echo_content==='chain'?'完整消息链':'纯文本'}`));
-  hint('被动回复会进入 AstrBot 回复处理流程；主动发送直接调用发送接口。群 / 用户白名单和发送方式在插件配置中设置。这里的开关是临时覆盖，重载后恢复配置。',box);
-  const row=el('div',null,'toolbar');box.append(row);
-  for(const [action,label]of [['on','开启复读'],['off','关闭复读'],['reset','恢复配置']])button(label,async()=>{state.runtime=await api('echo',{action});render();},row);
-  const coverage=card('采集能力与边界',content);
-  for(const [key,title]of [['handlers','插件执行边界'],['runner','内置 Agent 逐轮请求'],['wire_payload','最终 HTTP 请求报文']])coverage.append(el('p',`${r.coverage?.[key]?'已启用':'未覆盖'} · ${title}`));
-  hint('仅采集启用之后发生的事件。插件私有后台任务、第三方 Agent、绕过 AstrBot 的网络请求、模型内部思考均不保证可见。插件名归因覆盖已包装的事件处理函数；并发 / 嵌套修改只证明发生在执行区间。',coverage);
-  if(!r.trace_enabled)hint('日志采集已关闭，可在插件配置中开启并重载。',coverage);
-  if(r.storage_error)hint(r.storage_error,coverage);
-  hint('数据默认保存在本机。单阶段 256 KiB、单记录 2 MiB / 300 阶段，总内容约 64 MiB；触及上限会明确标记。已知密钥字段会隐藏，但聊天正文仍可能含隐私。',coverage);
-  button('清空当前调试记录',async()=>{if(!window.confirm('清空当前内存及数据库中的调试记录？旧版 JSONL 备份会保留。'))return;await api('traces/clear',{});state.trace=null;state.left=null;await refresh();render();},coverage).className='danger';
+  const r = state.runtime;
+  const box = card('复读', content);
+  const echo = r.echo_active || r.echo;
+  const active = echo === '开';
+  const followsConfig = r.echo?.startsWith('配置默认');
+  const status = ['开', '关'].includes(echo) ? (active ? '已开启' : '已关闭') : '状态未知';
+  box.querySelector('h3').append(el('small', status + (followsConfig ? ' · 跟随配置' : ''), active ? 'good' : 'muted'));
+  const mode = r.send_mode === 'proactive' ? '主动发送' : '被动回复';
+  const kind = r.echo_content === 'chain' ? '完整消息链' : '纯文本';
+  box.append(el('p', mode + ' · ' + kind + '。复读范围和发送方式可在插件配置中设置。'));
+  const row = el('div', null, 'toolbar');
+  box.append(row);
+  for (const [action, label] of [['on','开启复读'], ['off','关闭复读'], ['reset','恢复配置']]) {
+    const control = button(label, async () => {
+      state.runtime = await api('echo', {action});
+      render();
+    }, row);
+    control.disabled = action === 'reset' ? !!followsConfig : action === 'on' ? echo === '开' : echo === '关';
+  }
+  box.append(el('p', '这里的开关临时生效。重载插件或点击“恢复配置”后，重新使用插件配置。', 'muted'));
+  raw('两种发送方式有什么区别？', '被动回复会经过 AstrBot 的回复处理流程。主动发送直接调用发送接口。', box);
+
+  const coverage = card('采集范围', content);
+  if (r.trace_enabled === false) hint('采集已关闭。可在插件配置中开启并重载插件。', coverage);
+  const list = el('div', null, 'coverage-list');
+  coverage.append(list);
+  for (const [key, title] of [['handlers','插件执行前后的变化'], ['runner','内置代理的模型请求'],
+    ['runner_tools','内置代理的工具调用'], ['wire_payload','最终发出的 HTTP 报文']]) {
+    const item = el('div', title);
+    const enabled = r.trace_enabled !== false && r.coverage?.[key];
+    item.append(el('span', enabled ? '已启用' : '未覆盖', enabled ? 'good' : 'muted'));
+    list.append(item);
+  }
+  coverage.append(el('p', '仅记录开启采集后发生的事件。插件后台任务、第三方代理和绕过 AstrBot 的请求可能无法采集。', 'muted'));
+  raw('如何判断插件来源？', '通过比较插件处理前后的内容识别改动。如果多个插件同时运行或互相调用，只能确定变化发生在这段时间内。', coverage);
+
+  const storage = card('本机记录', content);
+  if (r.storage_error) hint(r.storage_error, storage);
+  storage.append(el('p', '记录可能包含聊天正文和工具参数，导出分享前请先检查隐私。', 'muted'));
+  raw('存储上限', '每个阶段最多 256 KiB，每条记录最多 2 MiB 或 300 个阶段。全部记录的内容上限约为 64 MiB。超过单条限制时，面板会标记截断。', storage);
+  button('清空调试记录', async () => {
+    if (!window.confirm('清空内存和数据库中的所有调试记录？此操作无法撤销。旧版 JSONL 备份会保留。')) return;
+    await api('traces/clear', {});
+    ++selectionVersion;
+    ++compareSelectionVersion;
+    loadingDetail = false;
+    compareSearch.loading = false;
+    state.trace = null;
+    state.left = null;
+    state.traces = [];
+    renderList();
+    render();
+    await refresh();
+  }, storage).className = 'danger';
 }
 
 function exportPreview() {
   const trace=structuredClone(state.trace);
   for(const key of ['umo','sender_id','sender_name','group_id','group_name','platform_id'])trace[key]='[已隐藏]';
   const text=JSON.stringify(trace,null,2).replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+/gi,'Bearer [已隐藏]').replace(/\bsk-[A-Za-z0-9_-]{12,}/g,'[已隐藏密钥]');
-  content.replaceChildren();
-  content.append(el('h2','导出预览'));
-  hint('已隐藏记录头部身份字段和部分常见密钥格式。正文、工具参数及路径仍可能包含个人信息，请检查后再分享。',content);
-  raw('即将导出的内容',text,content,true);
-  const row=el('div',null,'toolbar export-actions');content.append(row);
+  const dialog = el('dialog', null, 'export-preview');
+  const title = el('h2', '导出这条记录');
+  title.id = 'export-title';
+  dialog.setAttribute('aria-labelledby', title.id);
+  dialog.append(title);
+  hint('已隐藏记录头部的身份信息和部分常见密钥。正文、工具参数和路径仍可能包含隐私，分享前请先检查。', dialog);
+  const preview = el('pre', text);
+  preview.tabIndex = 0;
+  const row = el('div', null, 'toolbar export-actions');
+  dialog.append(preview, row);
+  button('关闭', () => dialog.close(), row);
   button('下载此 JSON',()=>{
     const url=URL.createObjectURL(new Blob([text],{type:'application/json'}));
     const link=el('a');link.href=url;link.download=`msgdebugger-${trace.id}.json`;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   },row);
-  button('返回',()=>render(),row);
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 scrollTopButton(document.querySelector('aside'), '对话记录回到顶部');
